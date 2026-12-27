@@ -1,8 +1,8 @@
 <p align="center">
-<a href="https://github.com/CalLabsAI/cal-perfdiag-releases/releases/latest"><img src="assets/readme/banner.png" width="100%" alt="Cal - PerfDiag 0.1.0. A tiny Windows app, written entirely in Rust. Finds your game, records how it runs and explains its stutters."></a>
+<a href="https://github.com/CalLabsAI/cal-perfdiag/releases/latest"><img src="assets/readme/banner.png" width="100%" alt="Cal - PerfDiag 0.1.0. A tiny Windows app, written entirely in Rust. Finds your game, records how it runs and explains its stutters."></a>
 </p>
 <p align="center">
-<a href="https://github.com/CalLabsAI/cal-perfdiag-releases/releases/latest"><img src="assets/readme/download.png" width="32%" alt="Download"></a>
+<a href="https://github.com/CalLabsAI/cal-perfdiag/releases/latest"><img src="assets/readme/download.png" width="32%" alt="Download"></a>
 <a href="BUILD.md"><img src="assets/readme/build.png" width="32%" alt="Build"></a>
 <a href="DESIGN.md"><img src="assets/readme/design.png" width="32%" alt="Design"></a>
 </p>

@@ -2,8 +2,6 @@
 
 Design version 0.7.0, 27 December 2026. Status: approved. App version 0.1.0 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
 
-Mockups: https://claude.ai/artifact/X5NcE3QhcJrURBmfK2aeCB (private)
-
 ## What it is
 
 One small, portable Windows program, `Cal-PerfDiag.exe`. Leave it open while you play. It finds the game, records performance, and can show an overlay. When the game closes, it explains where the game stuttered and what the likely causes were.
