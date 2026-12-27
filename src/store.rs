@@ -1,0 +1,214 @@
+//! Settings as a small text file. Anything damaged falls back to its default.
+use crate::app::{NAME_MAX, Options, SENSITIVITY, Shortcut};
+use crate::font;
+use crate::model::*;
+use std::{fmt::Write, fs, io, path::PathBuf, str::FromStr};
+
+const FIRST: &str = "cal-perfdiag 1";
+
+pub fn to_text(o: &Options) -> String {
+    let mut s = String::from(FIRST);
+    let n = u8::from;
+    let _ = write!(
+        s,
+        "\nshow={}\nauto={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
+        n(o.show), n(o.auto), o.sensitivity, o.keep, o.theme, o.current, o.height
+    );
+    for k in &o.keys {
+        let _ = write!(s, "{} {} ", k.mods, k.key);
+    }
+    for (key, names) in [("ignored", &o.ignored), ("allowed", &o.allowed)] {
+        names.iter().for_each(|n| s += &format!("\n{key}={n}"));
+    }
+    if let Some((x, y)) = o.at {
+        let _ = write!(s, "\nat={x} {y}");
+    }
+    for Preset { name, cfg: c } in &o.presets {
+        let _ = write!(
+            s,
+            "\npreset={} {} {} {} {} {} {} {} {} {}",
+            c.on, n(c.font == Font::Plain), n(c.labels), c.cols, c.size, c.gap, c.back, c.seen, c.x, c.y
+        );
+        c.order.iter().for_each(|v| s += &format!(" {v}"));
+        c.colours.iter().for_each(|v| s += &format!(" {v}"));
+        let _ = write!(s, " {name}\nstyle={} {} {} {}", n(c.bold), n(c.outline), c.pad, c.round);
+        if let Font::Installed(f) = c.font {
+            let _ = write!(s, "\nfont={}", f.name());
+        }
+    }
+    s + "\n"
+}
+
+fn list<T: FromStr>(s: &str) -> Vec<T> {
+    s.split_whitespace().map_while(|v| v.parse().ok()).collect()
+}
+
+fn preset(line: &str, i: usize) -> Option<Preset> {
+    const NUMBERS: usize = 10 + READINGS + 7;
+    let mut parts = line.splitn(NUMBERS + 1, ' ');
+    let v: Vec<u32> = parts.by_ref().take(NUMBERS).map_while(|v| v.parse().ok()).collect();
+    if v.len() != NUMBERS {
+        return None;
+    }
+    let mut order: [u8; READINGS] = std::array::from_fn(|k| v[10 + k].min(255) as u8);
+    let mut sorted = order;
+    sorted.sort();
+    if sorted != built_in(1).order {
+        order = built_in(1).order;
+    }
+    let part = |k: usize, min: u32, max: u32| v[k].clamp(min, max) as u8;
+    let cfg = Cfg {
+        order,
+        on: v[0] & ((1 << READINGS) - 1),
+        font: if v[1] == 1 { Font::Plain } else { Font::Dots },
+        bold: false,
+        outline: false,
+        labels: v[2] == 1,
+        cols: part(3, 1, 6),
+        size: part(4, 10, 40),
+        gap: part(5, 0, 12),
+        // Older settings have no style line, and looked like this.
+        pad: (part(4, 10, 40) as f32 * 0.6).round() as u8,
+        round: 3,
+        back: part(6, 0, 100),
+        seen: part(7, 5, 100),
+        x: part(8, 0, 100),
+        y: part(9, 0, 100),
+        colours: std::array::from_fn(|k| v[10 + READINGS + k] & 0xffffff),
+    };
+    let name: String = match BUILT_IN.get(i) {
+        Some((name, _)) => (*name).into(),
+        None => parts.next().unwrap_or("").chars().filter(|&c| font::has(c)).take(NAME_MAX).collect(),
+    };
+    let name = if name.trim().is_empty() { "My preset".into() } else { name };
+    Some(Preset { name, cfg })
+}
+
+pub fn from_text(text: &str) -> Options {
+    let mut o = Options::default();
+    let mut lines = text.lines();
+    if lines.next() != Some(FIRST) {
+        return o;
+    }
+    // The number of presets so far, and the one that style lines belong to.
+    let (mut n, mut last) = (0, None);
+    for (key, value) in lines.filter_map(|l| l.split_once('=')) {
+        let number = value.trim().parse::<usize>().ok();
+        let choice = |count: usize, old: u8| number.filter(|v| *v < count).map_or(old, |v| v as u8);
+        match key {
+            "show" => o.show = choice(2, o.show as u8) == 1,
+            "auto" => o.auto = choice(2, o.auto as u8) == 1,
+            "sensitivity" => o.sensitivity = choice(SENSITIVITY.len(), o.sensitivity),
+            "keep" => o.keep = choice(3, o.keep),
+            "theme" => o.theme = choice(3, o.theme),
+            "current" => o.current = number.unwrap_or(1),
+            "height" => o.height = number.unwrap_or(660).clamp(300, 4000) as u16,
+            "ignored" if o.ignored.len() < 200 && !value.is_empty() => o.ignored.push(value.into()),
+            "allowed" if o.allowed.len() < 200 && !value.is_empty() => o.allowed.push(value.into()),
+            "at" => {
+                if let [x, y] = list(value)[..] {
+                    o.at = Some((x, y));
+                }
+            }
+            "keys" => {
+                for (k, &[mods, key]) in o.keys.iter_mut().zip(list::<u8>(value).as_chunks::<2>().0) {
+                    let read = Shortcut { mods: mods & 7, key };
+                    if read.valid() {
+                        *k = read;
+                    }
+                }
+            }
+            "preset" => {
+                last = preset(value, n).map(|p| {
+                    if n < BUILT_IN.len() {
+                        o.presets[n] = p;
+                        n
+                    } else {
+                        o.presets.push(p);
+                        o.presets.len() - 1
+                    }
+                });
+                n += 1;
+            }
+            "style" => {
+                if let (Some(i), &[bold, outline, pad, round]) = (last, &list::<u8>(value)[..]) {
+                    let c = &mut o.presets[i].cfg;
+                    (c.bold, c.outline, c.pad, c.round) = (bold == 1, outline == 1, pad.min(24), round.min(20));
+                }
+            }
+            "font" => {
+                if let (Some(i), Some(f)) = (last, Family::new(value)) {
+                    o.presets[i].cfg.font = Font::Installed(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    if o.current >= o.presets.len() {
+        o.current = 1;
+    }
+    o
+}
+
+pub fn folder() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.with_file_name("Cal-PerfDiag-data"))
+}
+
+pub fn load() -> Options {
+    let text = folder().and_then(|f| fs::read_to_string(f.join("settings.txt")));
+    from_text(&text.unwrap_or_default())
+}
+
+/// Writes a new file and then swaps it in, so a crash cannot leave half a file.
+pub fn save(text: &str) -> io::Result<()> {
+    let folder = folder()?;
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("settings.new"), text)?;
+    fs::rename(folder.join("settings.new"), folder.join("settings.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let mut o = Options { show: false, theme: 2, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
+        o.keys[1] = Shortcut { mods: 3, key: 0x71 };
+        (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
+        o.presets[0].cfg.reorder(18, 0);
+        let font = Font::Installed(Family::new("Segoe UI Black").unwrap());
+        o.presets[2].cfg.font = Font::Plain;
+        let cfg = Cfg { on: 0, x: 37, colours: [0x123456; 7], font, bold: true, outline: true, pad: 0, round: 20, ..built_in(3) };
+        o.presets.push(Preset { name: "Racing = 2 | é".into(), cfg });
+        assert_eq!(from_text(&to_text(&o)), o);
+    }
+
+    #[test]
+    fn settings_from_older_versions_look_the_same() {
+        let new = to_text(&Options::default());
+        let old: String = new.lines().filter(|l| !l.starts_with("style=")).map(|l| format!("{l}\n")).collect();
+        assert!(old.len() < new.len());
+        assert_eq!(from_text(&old), Options::default());
+    }
+
+    #[test]
+    fn damaged_settings_never_break_the_app() {
+        let good = to_text(&Options::default());
+        for text in ["", "nonsense", "cal-perfdiag 9\nshow=1", "cal-perfdiag 1\ncurrent=99\nkeys=9 9 9\nat=1\npreset=1 2 3"] {
+            assert_eq!(from_text(text), Options::default(), "{text}");
+        }
+        for cut in 0..good.len() {
+            let o = from_text(&good[..cut]);
+            assert!(o.current < o.presets.len());
+        }
+        let wild = good.replace("\npreset=", "\npreset=4294967295 9 9 99 99 99 999 0 999 999 7 7 7 ");
+        for p in from_text(&wild).presets {
+            let mut all = p.cfg.order;
+            all.sort();
+            assert_eq!(all, built_in(1).order);
+            assert!(p.cfg.cols <= 6 && p.cfg.size <= 40 && p.cfg.x <= 100);
+        }
+    }
+}

@@ -1,0 +1,23 @@
+//! Cal - PerfDiag. Finds the game, records how it runs and explains its stutters.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod analyse;
+mod app;
+mod capture;
+mod font;
+mod fonts;
+mod model;
+mod overlay;
+mod paint;
+#[cfg(test)]
+mod readme;
+mod record;
+mod sensors;
+mod store;
+mod trace;
+mod view;
+mod win;
+
+fn main() {
+    win::run();
+}

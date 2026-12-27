@@ -1,0 +1,765 @@
+//! Finds the game, measures it and records it, on its own thread. The window only gets told
+//! when there is something new, and capture never waits for it.
+use crate::analyse::{Spotter, size};
+use crate::font;
+use crate::model::{Live, Problem, READINGS};
+use crate::record::{self, Writer};
+use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
+use crate::trace::{self, Present, Refused, Trace};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::JoinHandle,
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    UI::{Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
+};
+
+/// Posted to the main window when `Capture::news` has something.
+pub const NEWS: u32 = WM_APP + 1;
+
+/// Apps that draw steadily but are not games.
+const NOT_GAMES: &str = " applicationframehost brave chrome claude code devenv discord dwm epicgameslauncher explorer \
+    firefox mmc mpc-be64 mpc-hc64 mpv msedge msedgewebview2 notepad obs64 opera photoshop potplayermini64 powershell \
+    screenclippinghost searchhost shellexperiencehost slack spotify startmenuexperiencehost steam steamwebhelper \
+    systemsettings taskmgr teams vivaldi vlc windowsterminal wmplayer zen zoom ";
+
+/// What the user wants, sent from the window.
+#[derive(Clone, Default)]
+pub struct Orders {
+    pub auto: bool,
+    pub sensitivity: u8,
+    pub ignored: Vec<String>,
+    /// Start or stop recording the current game.
+    pub record: Option<bool>,
+    pub quit: bool,
+}
+
+pub struct News {
+    pub live: Live,
+    /// The game's window, to place the overlay on the same screen.
+    pub window: isize,
+    /// A recording was just completed.
+    pub finished: bool,
+}
+
+#[derive(Default)]
+struct Link {
+    orders: Mutex<Orders>,
+    wake: Condvar,
+    news: Mutex<Option<News>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct Capture {
+    link: Arc<Link>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    pub fn start(folder: PathBuf, orders: Orders, window: HWND) -> Self {
+        let link = Arc::new(Link { orders: Mutex::new(orders), ..Default::default() });
+        let (own, window) = (link.clone(), window as isize);
+        let run = move || Worker::new(&own, folder, window).run();
+        let thread = std::thread::Builder::new().stack_size(256 * 1024).spawn(run).ok();
+        Self { link, thread }
+    }
+
+    pub fn order(&self, new: Orders) {
+        let mut orders = lock(&self.link.orders);
+        // A click that has not been seen yet must not get lost.
+        let record = new.record.or(orders.record);
+        *orders = Orders { record, ..new };
+    }
+
+    pub fn news(&self) -> Option<News> {
+        lock(&self.link.news).take()
+    }
+}
+
+/// Finishes the recording before the app closes.
+impl Drop for Capture {
+    fn drop(&mut self) {
+        lock(&self.link.orders).quit = true;
+        self.link.wake.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The window being used.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Front {
+    pid: u32,
+    window: isize,
+    /// Large enough to be a game.
+    big: bool,
+}
+
+fn front() -> Front {
+    unsafe {
+        let window = GetForegroundWindow();
+        let (mut pid, mut r): (u32, RECT) = std::mem::zeroed();
+        GetWindowThreadProcessId(window, &mut pid);
+        // Store games live inside a window that belongs to Windows.
+        let inner = FindWindowExW(window, std::ptr::null_mut(), windows_sys::core::w!("Windows.UI.Core.CoreWindow"), std::ptr::null());
+        if !inner.is_null() {
+            GetWindowThreadProcessId(inner, &mut pid);
+        }
+        GetClientRect(window, &mut r);
+        Front { pid, window: window as isize, big: r.right >= 640 && r.bottom >= 360 }
+    }
+}
+
+/// Whether the program in front has the screen to itself. Despite its name, the answer also
+/// covers OpenGL games.
+fn exclusive() -> bool {
+    let mut state = 0;
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+
+/// The game's title if it reads well, and otherwise its file name.
+fn title(window: isize, exe: &str) -> String {
+    let mut raw = [0u16; 128];
+    let n = unsafe { GetWindowTextW(window as HWND, raw.as_mut_ptr(), raw.len() as i32) };
+    pick_title(&String::from_utf16_lossy(&raw[..n.max(0) as usize]), exe)
+}
+
+fn pick_title(window: &str, exe: &str) -> String {
+    let clean: String = window.chars().filter(|c| !"™®©".contains(*c)).collect();
+    let clean = clean.trim();
+    let good = (2..=40).contains(&clean.chars().count())
+        && clean.chars().all(font::has)
+        && !clean.to_lowercase().contains("fps");
+    if good { clean.into() } else { stem(exe).into() }
+}
+
+fn stem(exe: &str) -> &str {
+    if exe.to_lowercase().ends_with(".exe") { &exe[..exe.len() - 4] } else { exe }
+}
+
+fn is_ignored(exe: &str, ignored: &[String]) -> bool {
+    ignored.iter().any(|i| i.eq_ignore_ascii_case(exe))
+}
+
+fn is_game(exe: &str, ignored: &[String]) -> bool {
+    let name = stem(exe).to_lowercase();
+    !name.is_empty() && !NOT_GAMES.contains(&format!(" {name} ")) && !is_ignored(exe, ignored)
+}
+
+/// Which of a program's outputs to time. Stays with `now` while it is still in use, and only
+/// falls back to the kernel's own event (0) for programs that never use another.
+fn pick_chain(frames: &[Present], pid: u32, now: Option<u64>) -> Option<u64> {
+    let mut counts: Vec<(u64, usize)> = vec![];
+    for f in frames.iter().filter(|f| f.pid == pid) {
+        match counts.iter_mut().find(|c| c.0 == f.chain) {
+            Some(c) => c.1 += 1,
+            None => counts.push((f.chain, 1)),
+        }
+    }
+    if now.is_some_and(|n| n != 0 && counts.iter().any(|c| c.0 == n)) {
+        return now;
+    }
+    let best = counts.iter().filter(|c| c.0 != 0).max_by_key(|c| c.1);
+    best.map(|c| c.0).or(now).or(counts.first().map(|c| c.0))
+}
+
+/// Looks in a row that must see steady drawing. Together they take two seconds.
+const LOOKS: u8 = 4;
+
+/// Notices when the window being used has drawn steadily for a while.
+#[derive(Default)]
+struct Finder {
+    pid: u32,
+    good: u8,
+}
+
+impl Finder {
+    /// Called about twice a second with the frames since the last call.
+    fn look(&mut self, frames: &[Present], front: Front, seconds: f32) -> bool {
+        let chain = pick_chain(frames, front.pid, None);
+        let n = frames.iter().filter(|f| f.pid == front.pid && Some(f.chain) == chain).count();
+        let steady = front.pid != 0 && front.big && n as f32 >= 20.0 * seconds;
+        self.good = if !steady { 0 } else if front.pid == self.pid { self.good + 1 } else { 1 };
+        self.pid = front.pid;
+        self.good >= LOOKS
+    }
+}
+
+/// Counts of frames by length, in tenths of a millisecond. Gives the lows at any moment
+/// without keeping every frame.
+struct Lengths {
+    counts: Vec<u32>,
+    total: u32,
+}
+
+impl Lengths {
+    fn add(&mut self, ms: f32) {
+        let last = self.counts.len() - 1;
+        self.counts[((ms * 10.0) as usize).min(last)] += 1;
+        self.total += 1;
+    }
+
+    /// Average frame rate over the slowest part of the frames.
+    fn low(&self, part: f32) -> f32 {
+        let want = ((self.total as f32 * part) as u32).max(1);
+        let (mut left, mut sum) = (want, 0.0);
+        for (i, &n) in self.counts.iter().enumerate().rev() {
+            let n = n.min(left);
+            sum += n as f32 * (i as f32 + 0.5) / 10.0;
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
+        want as f32 * 1000.0 / sum.max(0.1)
+    }
+}
+
+/// Pauses longer than this are loading or a frozen window, not a frame.
+const BREAK: f64 = 5.0;
+const COLUMNS: usize = 60;
+const POINTS: usize = 40;
+
+/// Everything measured about the current game. Knows nothing about Windows.
+struct Play {
+    chain: Option<u64>,
+    /// Counter value of the last frame. `None` after a pause.
+    last: Option<i64>,
+    /// Counter steps in a second.
+    freq: f64,
+    /// Seconds of play so far.
+    clock: f64,
+    recent: VecDeque<(f64, f32)>,
+    lengths: Lengths,
+    spotter: Spotter,
+    stutters: u32,
+    slow_end: f64,
+    /// Slowest frame in each half second, and in each tenth, for the two graphs.
+    halves: VecDeque<f32>,
+    tenths: VecDeque<f32>,
+}
+
+/// Adds a frame to a row of time slots that each hold their slowest frame.
+fn slot(list: &mut VecDeque<f32>, most: usize, before: f64, now: f64, width: f64, ms: f32) {
+    let steps = (now / width) as u64 - (before / width) as u64;
+    for _ in 0..steps.min(most as u64) {
+        list.push_back(ms);
+        if list.len() > most {
+            list.pop_front();
+        }
+    }
+    match list.back_mut() {
+        Some(v) => *v = v.max(ms),
+        None => list.push_back(ms),
+    }
+}
+
+impl Play {
+    fn new(freq: i64, sensitivity: u8) -> Self {
+        Self {
+            chain: None,
+            last: None,
+            freq: freq as f64,
+            clock: 0.0,
+            recent: VecDeque::new(),
+            lengths: Lengths { counts: vec![0; 2000], total: 0 },
+            spotter: Spotter::new(sensitivity),
+            stutters: 0,
+            slow_end: f64::MIN,
+            halves: VecDeque::new(),
+            tenths: VecDeque::new(),
+        }
+    }
+
+    /// Takes in new frames and passes each length in microseconds on to `each`.
+    fn frames(&mut self, all: &[Present], pid: u32, mut each: impl FnMut(u32)) {
+        let chain = pick_chain(all, pid, self.chain);
+        if chain != self.chain {
+            (self.chain, self.last) = (chain, None);
+        }
+        for f in all.iter().filter(|f| f.pid == pid && Some(f.chain) == chain) {
+            let Some(last) = self.last else {
+                self.last = Some(f.at);
+                continue;
+            };
+            let time = (f.at - last) as f64 / self.freq;
+            if time <= 0.0 {
+                continue;
+            }
+            self.last = Some(f.at);
+            if time > BREAK {
+                continue;
+            }
+            each((time * 1e6).round() as u32);
+            self.frame(time);
+        }
+        while self.recent.front().is_some_and(|r| r.0 < self.clock - 1.0) {
+            self.recent.pop_front();
+        }
+    }
+
+    fn frame(&mut self, time: f64) {
+        let (before, ms) = (self.clock, time as f32 * 1000.0);
+        self.clock += time;
+        self.recent.push_back((self.clock, ms));
+        self.lengths.add(ms);
+        slot(&mut self.halves, COLUMNS, before, self.clock, 0.5, ms);
+        slot(&mut self.tenths, POINTS, before, self.clock, 0.1, ms);
+        if self.spotter.slow(ms) {
+            self.stutters += u32::from(before - self.slow_end > 0.25);
+            self.slow_end = self.clock;
+        }
+    }
+
+    /// Seconds since the last frame.
+    fn waiting(&self, now: i64) -> f64 {
+        self.last.map_or(0.0, |l| ((now - l) as f64 / self.freq).clamp(0.0, BREAK))
+    }
+
+    fn fill(&self, live: &mut Live, now: i64) {
+        let sum: f32 = self.recent.iter().map(|r| r.1).sum();
+        let stalled = self.recent.is_empty() || self.waiting(now) > 1.5;
+        let frame = if stalled { 0.0 } else { sum / self.recent.len() as f32 };
+        let fps = if frame > 0.0 { 1000.0 / frame } else { 0.0 };
+        live.values[0] = format!("{fps:.0}");
+        live.values[1] = format!("{:.0}", self.lengths.low(0.01));
+        live.values[2] = format!("{:.0}", self.lengths.low(0.001));
+        live.values[3] = format!("{frame:.1} ms");
+        live.values[15] = self.stutters.to_string();
+        let top = self.spotter.normal().unwrap_or(16.7) * 4.0;
+        live.graph = self.tenths.iter().map(|v| (v / top).min(1.0)).collect();
+        live.history = vec![0; COLUMNS - self.halves.len()];
+        live.history.extend(self.halves.iter().map(|v| ((v / 6.0).round() as u8).clamp(1, 12)));
+        let note = if self.stutters > 0 { format!("last at {}", crate::model::clock(self.slow_end as u32)) } else { String::new() };
+        live.rows[4] = ["Stutters".into(), self.stutters.to_string(), note];
+    }
+}
+
+/// Turns the latest figures into text. A figure the PC does not give stays empty.
+fn describe(live: &mut Live, r: &Reading, game: Option<&Usage>, busiest: Option<&Usage>, time: String) {
+    let show = |v: f32, places: usize, unit: &str| {
+        if v.is_nan() { String::new() } else { format!("{v:.places$}{unit}") }
+    };
+    let v = &mut live.values;
+    v[4] = show(r.gpu, 0, "%");
+    v[5] = show(r.gpu_temp, 0, "°");
+    v[6] = show(r.gpu_ghz, 2, " GHz");
+    v[7] = show(r.gpu_power, 0, "%");
+    v[8] = show(r.vram, 1, " GB");
+    v[9] = show(r.cpu, 0, "%");
+    v[10] = show(r.core, 0, "%");
+    v[11] = show(r.cpu_ghz, 1, " GHz");
+    v[12] = show(r.ram, 1, " GB");
+    v[13] = game.map_or(String::new(), |g| size(g.ram));
+    v[14] = show(r.disk, 0, " MB/s");
+    v[16] = busiest.map_or("None".into(), |b| stem(&b.name).chars().filter(|&c| font::has(c)).take(16).collect());
+    v[17] = time;
+    let or = |s: &String| if s.is_empty() { "n/a".into() } else { s.clone() };
+    let of = |v: f32| if v.is_nan() { String::new() } else { format!("of {v:.0} GB") };
+    live.rows[0] = ["GPU".into(), or(&v[4]), v[5].clone()];
+    live.rows[1] = ["CPU".into(), or(&v[9]), v[11].clone()];
+    live.rows[2] = ["Video memory".into(), or(&v[8]), of(r.vram_size)];
+    live.rows[3] = ["RAM".into(), or(&v[12]), of(r.ram_size)];
+}
+
+/// A recording in progress, with its own clock because it can start in the middle of a game.
+struct Tape {
+    writer: Writer,
+    clock: f64,
+    flushed: f64,
+}
+
+/// Shorter games say too little to report on.
+const SHORTEST: f64 = 20.0;
+
+struct Game {
+    pid: u32,
+    window: isize,
+    exe: String,
+    name: String,
+    play: Play,
+    sensors: Sensors,
+    programs: Programs,
+    reading: Reading,
+    scan: Option<Scan>,
+    /// As it was while the game was last in front, because switching away ends it.
+    exclusive: bool,
+    tape: Option<Tape>,
+    turn: u32,
+}
+
+struct Worker<'a> {
+    link: &'a Link,
+    folder: PathBuf,
+    window: isize,
+    freq: i64,
+    finder: Finder,
+    game: Option<Game>,
+    finished: bool,
+    /// The app in front that is not a game, and how many apps were ignored at the time.
+    passed: (u32, usize),
+    skipped: String,
+}
+
+impl<'a> Worker<'a> {
+    fn new(link: &'a Link, folder: PathBuf, window: isize) -> Self {
+        Self { link, folder, window, freq: trace::frequency(), finder: Finder::default(), game: None, finished: false, passed: (0, 0), skipped: String::new() }
+    }
+
+    /// Waits, and returns the orders, or `None` when the app is closing.
+    fn wait(&self, time: Duration) -> Option<Orders> {
+        let orders = lock(&self.link.orders);
+        let mut orders =
+            self.link.wake.wait_timeout_while(orders, time, |o| !o.quit).unwrap_or_else(|e| e.into_inner()).0;
+        (!orders.quit).then(|| {
+            let now = orders.clone();
+            orders.record = None;
+            now
+        })
+    }
+
+    fn tell(&mut self, mut live: Live) {
+        if live.game.is_empty() {
+            live.skipped = self.skipped.clone();
+        }
+        let window = self.game.as_ref().map_or(0, |g| g.window);
+        let mut news = lock(&self.link.news);
+        // The window may not have read the last one yet.
+        let finished = std::mem::take(&mut self.finished) || news.as_ref().is_some_and(|n| n.finished);
+        *news = Some(News { live, window, finished });
+        drop(news);
+        unsafe { PostMessageW(self.window as HWND, NEWS, 0, 0) };
+    }
+
+    fn run(mut self) {
+        let mut trace = Trace::start();
+        let mut frames: Vec<Present> = vec![];
+        let mut looked = trace::counter();
+        loop {
+            let running = match &trace {
+                Ok(t) => t,
+                Err(why) => {
+                    let problem = match *why {
+                        Refused::NeedsAdmin => Problem::NeedsAdmin,
+                        Refused::Other(e) => Problem::Failed(e),
+                    };
+                    self.end();
+                    self.tell(Live { problem: Some(problem), ..Default::default() });
+                    while self.wait(Duration::from_secs(3600)).is_some() {}
+                    return;
+                }
+            };
+            let time = if self.game.is_some() { 250 } else { 500 };
+            let Some(orders) = self.wait(Duration::from_millis(time)) else { break };
+            let alive = running.take(&mut frames);
+            let now = trace::counter();
+            if self.game.is_some() {
+                self.step(&frames, now, &orders);
+            } else {
+                let seconds = (now - looked) as f32 / self.freq as f32;
+                self.search(&frames, seconds, &orders);
+            }
+            looked = now;
+            if !alive {
+                // Another program stopped the trace, so start it again.
+                drop(trace);
+                trace = Trace::start();
+            }
+        }
+        self.end();
+    }
+
+    fn search(&mut self, frames: &[Present], seconds: f32, orders: &Orders) {
+        let front = front();
+        if front.pid == std::process::id() || !self.finder.look(frames, front, seconds) {
+            return;
+        }
+        // Finding the name takes time, so an app that was passed over is not looked up again.
+        let now = (front.pid, orders.ignored.len());
+        if self.passed == now {
+            return;
+        }
+        let mut programs = Programs::default();
+        let Some(exe) = programs.name(front.pid) else { return };
+        if !is_game(&exe, &orders.ignored) {
+            self.passed = now;
+            if is_ignored(&exe, &orders.ignored) && self.skipped != exe {
+                self.skipped = exe;
+                self.tell(Live::default());
+            }
+            return;
+        }
+        self.passed = (0, 0);
+        self.skipped.clear();
+        let mut sensors = Sensors::new();
+        let mut game = Game {
+            pid: front.pid,
+            window: front.window,
+            name: title(front.window, &exe),
+            exe,
+            play: Play::new(self.freq, orders.sensitivity),
+            reading: sensors.read(),
+            sensors,
+            programs,
+            scan: None,
+            exclusive: false,
+            tape: None,
+            turn: 0,
+        };
+        if orders.auto {
+            game.tape = tape(&self.folder, &game.name);
+        }
+        self.finder = Finder::default();
+        self.game = Some(game);
+    }
+
+    fn step(&mut self, frames: &[Present], now: i64, orders: &Orders) {
+        let Some(g) = &mut self.game else { return };
+        let front = front();
+        let active = front.pid == g.pid;
+        g.turn += 1;
+        if active {
+            g.window = front.window;
+            let Game { play, tape, .. } = g;
+            play.frames(frames, g.pid, |micros| {
+                if let Some(t) = tape {
+                    t.clock += f64::from(micros) / 1e6;
+                    t.writer.encoder.frame(micros);
+                }
+            });
+            g.reading = g.sensors.read();
+        } else {
+            g.play.last = None; // Time in other windows is left out.
+        }
+        let at = |t: &Tape| (t.clock + g.play.waiting(now)) as f32;
+        if let Some(t) = g.tape.as_mut().filter(|_| active) {
+            t.writer.encoder.sample(at(t), &g.reading);
+        }
+        // Twice a second, because what a program did after the last look is lost when it closes.
+        if g.turn % 2 == 1 {
+            let scan = g.programs.scan(g.pid);
+            let closed = scan.game.is_none();
+            if let (Some(t), Some(game), true) = (&mut g.tape, &scan.game, active) {
+                t.writer.encoder.look(at(t), game.ram, &scan.busy);
+            }
+            g.scan = Some(scan);
+            // A different game may have been started while this one is still open.
+            let other = !active && self.finder.look(frames, front, 0.25);
+            let ignored = !is_game(&g.exe, &orders.ignored);
+            if closed || other || ignored {
+                if ignored {
+                    self.skipped = g.exe.clone();
+                }
+                self.end();
+                self.tell(Live::default());
+                return;
+            }
+        }
+        match orders.record {
+            Some(true) if g.tape.is_none() => g.tape = tape(&self.folder, &g.name),
+            Some(false) => {
+                if let Some(t) = g.tape.take() {
+                    self.finished |= finish(t);
+                }
+            }
+            _ => {}
+        }
+        let mut broken = false;
+        if let Some(t) = g.tape.as_mut().filter(|t| t.clock - t.flushed >= 10.0) {
+            t.flushed = t.clock;
+            broken = t.writer.flush().is_err();
+        }
+        if broken && let Some(t) = g.tape.take() {
+            self.finished |= finish(t); // The disk is full. Keep what was saved.
+        }
+        if g.turn.is_multiple_of(2) {
+            if active {
+                g.exclusive = exclusive();
+            }
+            let live = self.live(active, now);
+            self.tell(live);
+        }
+    }
+
+    fn live(&self, front: bool, now: i64) -> Live {
+        let Some(g) = &self.game else { return Live::default() };
+        let mut live = Live {
+            game: g.name.clone(),
+            exe: g.exe.clone(),
+            front,
+            guard: g.scan.as_ref().and_then(|s| s.guard),
+            exclusive: g.exclusive,
+            recording: g.tape.is_some(),
+            seconds: g.tape.as_ref().map_or(0, |t| t.clock as u32),
+            ..Default::default()
+        };
+        debug_assert_eq!(live.values.len(), READINGS);
+        let scan = g.scan.as_ref();
+        let time = record::time_of_day(&record::local(record::now()));
+        describe(&mut live, &g.reading, scan.and_then(|s| s.game.as_ref()), scan.and_then(|s| s.busy.first()), time);
+        g.play.fill(&mut live, now);
+        live
+    }
+
+    fn end(&mut self) {
+        if let Some(t) = self.game.take().and_then(|g| g.tape) {
+            self.finished |= finish(t);
+        }
+    }
+}
+
+fn tape(folder: &Path, name: &str) -> Option<Tape> {
+    let mut start = record::now();
+    // Two recordings can begin in the same second.
+    let writer = (0..5).find_map(|_| {
+        let w = Writer::new(folder, name, start).ok();
+        start += 1;
+        w
+    })?;
+    Some(Tape { writer, clock: 0.0, flushed: 0.0 })
+}
+
+/// Returns whether there is a recording worth showing.
+fn finish(mut t: Tape) -> bool {
+    if t.clock < SHORTEST {
+        t.writer.discard();
+        return false;
+    }
+    // When this fails the earlier parts are still on disk.
+    let _ = t.writer.flush();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(pid: u32, chain: u64, from: i64, step: i64, count: i64) -> Vec<Present> {
+        (0..count).map(|i| Present { pid, chain, at: from + i * step }).collect()
+    }
+
+    #[test]
+    fn a_game_is_found_after_four_steady_looks() {
+        let front = Front { pid: 7, window: 1, big: true };
+        let mut f = Finder::default();
+        let good = [run(7, 5, 0, 1, 60), run(9, 1, 0, 1, 500)].concat();
+        assert_eq!([0; 4].map(|_| f.look(&good, front, 0.5)), [false, false, false, true]);
+        assert!(!f.look(&run(7, 5, 0, 1, 5), front, 1.0), "an app that rarely draws is not a game");
+        assert_eq!([0; 5].map(|_| f.look(&good, Front { big: false, ..front }, 0.5)), [false; 5]);
+        (1..LOOKS).for_each(|_| assert!(!f.look(&good, front, 0.5)));
+        assert!(!f.look(&run(9, 1, 0, 1, 60), Front { pid: 9, ..front }, 1.0), "switching windows starts again");
+        assert!(!Finder::default().look(&good, Front::default(), 1.0));
+    }
+
+    #[test]
+    fn known_apps_and_ignored_apps_are_not_games() {
+        let ignored = ["My App.exe".to_string()];
+        for name in ["chrome.exe", "Discord.exe", "EXPLORER.EXE", "my app.exe", "", ".exe"] {
+            assert!(!is_game(name, &ignored), "{name}");
+        }
+        for name in ["eldenring.exe", "cod.exe", "Game", "chromehounds.exe"] {
+            assert!(is_game(name, &ignored), "{name}");
+        }
+    }
+
+    #[test]
+    fn titles_are_readable() {
+        assert_eq!(pick_title("ELDEN RING™", "eldenring.exe"), "ELDEN RING");
+        assert_eq!(pick_title("原神", "GenshinImpact.exe"), "GenshinImpact");
+        assert_eq!(pick_title("My Game | 144 FPS", "mygame.exe"), "mygame");
+        assert_eq!(pick_title("", "Game.EXE"), "Game");
+    }
+
+    #[test]
+    fn the_right_output_is_timed() {
+        let mixed = [run(7, 0, 0, 1, 90), run(7, 5, 0, 1, 60), run(7, 6, 0, 1, 10), run(8, 9, 0, 1, 99)].concat();
+        assert_eq!(pick_chain(&mixed, 7, None), Some(5));
+        assert_eq!(pick_chain(&mixed, 7, Some(6)), Some(6), "stays with the output in use");
+        assert_eq!(pick_chain(&mixed, 7, Some(0)), Some(5), "a better source replaces the kernel's");
+        assert_eq!(pick_chain(&run(7, 0, 0, 1, 9), 7, None), Some(0), "Vulkan and OpenGL");
+        assert_eq!(pick_chain(&run(7, 0, 0, 1, 9), 7, Some(5)), Some(5), "both kinds never mix");
+        assert_eq!(pick_chain(&[], 7, None), None);
+    }
+
+    /// The counter runs at 10 MHz here, so 69,444 steps is a frame at 144 FPS.
+    const FREQ: i64 = 10_000_000;
+
+    #[test]
+    fn frames_are_timed_and_pauses_left_out() {
+        let mut p = Play::new(FREQ, 1);
+        let mut got = vec![];
+        let second = |from: i64| run(7, 5, from, 69_444, 144);
+        for s in 0..10 {
+            p.frames(&second(s * 144 * 69_444), 7, |m| got.push(m));
+        }
+        assert_eq!((got.len(), got[0]), (1439, 6944));
+        p.last = None;
+        p.frames(&second(FREQ * 600), 7, |m| got.push(m));
+        assert!(got.iter().all(|&m| m < 7000), "time in another window is not a slow frame");
+        p.frames(&second(FREQ * 700), 7, |m| got.push(m));
+        assert!(got.iter().all(|&m| m < 7000), "nor is a long load");
+        let end = p.last.unwrap();
+        p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, |m| got.push(m));
+        assert_eq!((got.last(), p.stutters), (Some(&100_000), 1));
+
+        let mut live = Live::default();
+        p.fill(&mut live, end + FREQ / 10);
+        let fps: f32 = live.values[0].parse().unwrap();
+        assert!((125.0..=140.0).contains(&fps), "{fps}");
+        assert_eq!((live.history.len(), *live.history.last().unwrap()), (60, 12));
+        assert_eq!(live.rows[4][1..], ["1", "last at 0:12"]);
+        p.fill(&mut live, end + FREQ * 4);
+        assert_eq!(live.values[0], "0", "a frozen game shows no frames");
+    }
+
+    #[test]
+    fn live_lows_match_the_report() {
+        let mut l = Lengths { counts: vec![0; 2000], total: 0 };
+        (0..990).for_each(|_| l.add(10.0));
+        (0..10).for_each(|_| l.add(50.0));
+        assert_eq!([l.low(0.01).round(), l.low(0.001).round()], [20.0, 20.0]);
+        l.add(9999.0);
+        assert!(l.low(0.001) > 0.0);
+    }
+
+    #[test]
+    fn missing_readings_stay_empty() {
+        let mut r = record::tests::reading();
+        (r.gpu_temp, r.vram, r.vram_size) = (f32::NAN, f32::NAN, f32::NAN);
+        let mut live = Live::default();
+        describe(&mut live, &r, None, None, "8:14 pm".into());
+        assert_eq!([&live.values[4], &live.values[5], &live.values[8], &live.values[13]], ["95%", "", "", ""]);
+        assert_eq!(live.rows[2], ["Video memory", "n/a", ""]);
+    }
+
+    #[test]
+    fn short_recordings_are_thrown_away() {
+        let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-tape", std::process::id()));
+        let _ = std::fs::remove_dir_all(&f);
+        assert!(!finish(tape(&f, "A").unwrap()));
+        assert_eq!(record::list(&f, 9).len(), 0);
+        let mut long = [tape(&f, "B").unwrap(), tape(&f, "C").unwrap()];
+        long.iter_mut().for_each(|t| t.clock = 60.0);
+        assert!(long.into_iter().all(finish));
+        assert_eq!(record::list(&f, 9).len(), 2, "two in the same second are both kept");
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+
+    /// Without admin rights the app must hear why, and closing must not hang.
+    #[test]
+    fn the_thread_reports_and_stops() {
+        let c = Capture::start(std::env::temp_dir(), Orders::default(), std::ptr::null_mut());
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(news) = c.news() {
+            assert_eq!(news.live.problem, Some(Problem::NeedsAdmin));
+        }
+    }
+}

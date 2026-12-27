@@ -1,0 +1,1310 @@
+//! Draws every screen, and records where each control is.
+use crate::app::*;
+use crate::font::{self, Face};
+use crate::model::*;
+use crate::overlay::Plan;
+use crate::paint::{Canvas, LOGO, Rect};
+
+/// The colours of the app window.
+struct Inks {
+    back: u32,
+    text: u32,
+    strong: u32,
+    soft: u32,
+    muted: u32,
+    line: u32,
+    outline: u32,
+    edge: u32,
+    unlit: u32,
+    calm: u32,
+    lit: u32,
+    hot: u32,
+    off: u32,
+    popup: u32,
+    hover: u32,
+    faint: u32,
+}
+
+const DARK: Inks = Inks {
+    back: 0x151617, text: 0xeeeeee, strong: 0xffffff, soft: 0xb3b3b3, muted: 0xa3a5a7, line: 0x2a2c2e,
+    outline: 0x3a3c3e, edge: 0x4a4d50, unlit: 0x26282a, calm: 0x686b6e, lit: 0xf4f4f4, hot: CORAL, off: 0x74777a,
+    popup: 0x1e2022, hover: 0x2a2c2e, faint: 0x6b6e71,
+};
+const LIGHT: Inks = Inks {
+    back: 0xf5f5f3, text: 0x1b1c1d, strong: 0x000000, soft: 0x4d5053, muted: 0x5b5e61, line: 0xdddedd,
+    outline: 0xbfc1c3, edge: 0x9b9ea1, unlit: 0xdedfdf, calm: 0x94979a, lit: 0x1b1c1d, hot: 0xb0413d, off: 0x85888b,
+    popup: 0xffffff, hover: 0xececea, faint: 0x9a9da0,
+};
+
+pub fn back(app: &App) -> u32 {
+    if app.light() { LIGHT.back } else { DARK.back }
+}
+
+/// The landscape behind the overlay in previews.
+pub fn scene(c: &mut Canvas, r: Rect) {
+    let k = c.scale;
+    c.fill(r, 0x5f7683);
+    let px = |x: f32, y: f32| ((r.x + x * r.w / 400.0) * k, (r.y + y * r.h / 150.0) * k);
+    let bounds = [r.x * k, r.y * k, r.right() * k, r.bottom() * k];
+    let mut s = c.shape(bounds);
+    let far = [(0.0, 80.0), (70.0, 48.0), (125.0, 74.0), (200.0, 36.0), (275.0, 76.0), (335.0, 54.0), (400.0, 80.0), (400.0, 150.0), (0.0, 150.0)];
+    for (i, (x, y)) in far.into_iter().enumerate() {
+        let (x, y) = px(x, y);
+        if i == 0 { s.move_to(x, y) } else { s.line_to(x, y) }
+    }
+    c.finish(s, 0x50656f);
+    let mut s = c.shape(bounds);
+    let (x, y) = px(0.0, 104.0);
+    s.move_to(x, y);
+    for q in [(110.0, 84.0, 220.0, 94.0), (320.0, 84.0, 400.0, 98.0)] {
+        let ((cx, cy), (x, y)) = (px(q.0, q.1), px(q.2, q.3));
+        s.curve_to(cx, cy, x, y);
+    }
+    for (x, y) in [px(400.0, 150.0), px(0.0, 150.0)] {
+        s.line_to(x, y);
+    }
+    c.finish(s, 0x354841);
+}
+
+const S: f32 = 13.0;
+const TITLE: f32 = 38.0;
+const TOP: f32 = 74.0;
+const LEFT: f32 = 20.0;
+const RIGHT: f32 = WIDTH - 20.0;
+const WIDE: f32 = RIGHT - LEFT;
+const BUTTON: f32 = 32.0;
+
+struct View<'a> {
+    c: &'a mut Canvas,
+    app: &'a App,
+    ink: &'static Inks,
+    f: Frame,
+    clip: Rect,
+    /// Bottom of the body, where the buttons sit.
+    end: f32,
+}
+
+/// Draws the whole window and returns what is where.
+pub fn draw(app: &App, c: &mut Canvas) -> Frame {
+    let (w, h) = (c.w as f32 / c.scale, c.h as f32 / c.scale);
+    let ink = if app.light() { &LIGHT } else { &DARK };
+    let body = Rect::new(0.0, TOP, w, (h - TOP).max(0.0));
+    let body_h = (HEIGHT - TOP).max(body.h);
+    let f = Frame { body, body_h, ..Frame::default() };
+    let mut v = View { c, app, ink, f, clip: Rect::new(0.0, 0.0, w, h), end: TOP - app.scroll + body_h - 14.0 };
+    v.title();
+    v.clip_to(body);
+    let y = TOP - app.scroll + 16.0;
+    match app.screen {
+        Screen::Live => v.live(y),
+        Screen::Report => v.report(y),
+        Screen::Details => v.details(y),
+        Screen::Overlay => v.overlay(y),
+        Screen::Settings => v.settings(y),
+        Screen::Ignored => v.ignored(y),
+        _ => v.editor(y),
+    }
+    v.clip_to(Rect::new(0.0, 0.0, w, h));
+    if body_h > body.h + 1.0 {
+        let size = body.h * body.h / body_h;
+        let at = body.y + app.scroll / body_h * body.h;
+        v.c.round(Rect::new(w - 5.0, at, 3.0, size), 1.5, ink.edge, 255);
+    }
+    if let Some(menu) = app.menu {
+        v.popup(menu, h);
+    }
+    v.f
+}
+
+impl View<'_> {
+    fn clip_to(&mut self, r: Rect) {
+        self.clip = r;
+        self.c.clip(Some(r));
+    }
+
+    /// Records a control and draws its focus outline. Returns whether the pointer is on it.
+    fn hit(&mut self, act: Act, r: Rect) -> bool {
+        self.put(act, r, true)
+    }
+
+    fn put(&mut self, act: Act, r: Rect, stop: bool) -> bool {
+        self.f.hits.push(Hit { act, r, clip: self.clip, stop });
+        if self.app.outline && self.app.focus == Some(act) {
+            self.c.frame(r.grow(2.0), 4.0, 2.0, self.ink.text);
+        }
+        self.app.hover == Some(act) && self.app.press.is_none_or(|p| p == act)
+    }
+
+    fn say(&mut self, x: f32, mid: f32, s: &str, ink: u32) -> f32 {
+        self.c.text(Face::Text, S, x, mid, s, ink)
+    }
+    fn say_right(&mut self, right: f32, mid: f32, s: &str, ink: u32) {
+        self.c.text_right(Face::Text, S, right, mid, s, ink);
+    }
+    fn big(&mut self, size: f32, x: f32, mid: f32, s: &str) {
+        self.c.text(Face::Dots, size, x, mid, s, self.ink.text);
+    }
+    fn rule(&mut self, y: f32) {
+        self.c.rule(LEFT, y, WIDE, 1.0, self.ink.line);
+    }
+
+    /// A word that can be clicked. Returns where it ends.
+    fn word(&mut self, act: Act, x: f32, mid: f32, s: &str, ink: u32) -> f32 {
+        let w = font::width(Face::Text, S, s);
+        let hot = self.hit(act, Rect::new(x - 4.0, mid - 15.0, w + 8.0, 30.0));
+        self.say(x, mid, s, if hot { self.ink.strong } else { ink });
+        x + w
+    }
+
+    fn button(&mut self, act: Act, s: &str) -> f32 {
+        let r = Rect::new(LEFT, self.end - BUTTON, font::width(Face::Text, S, s) + 30.0, BUTTON);
+        let hot = self.hit(act, r);
+        self.c.frame(r, 4.0, 1.0, if hot { self.ink.calm } else { self.ink.outline });
+        self.say(LEFT + 15.0, r.mid(), s, if hot { self.ink.strong } else { self.ink.text });
+        r.right()
+    }
+
+    /// A large dot when chosen, and a small one when not.
+    fn mark(&mut self, x: f32, y: f32, on: bool) {
+        self.c.circle(x, y, if on { 5.0 } else { 2.0 }, if on { self.ink.lit } else { self.ink.off });
+    }
+
+    /// The switch itself. `right` is its right edge.
+    fn switch(&mut self, right: f32, mid: f32, on: bool) {
+        let (a, b) = (right - 23.0, right - 7.0);
+        let (big, small) = if on { (b, a) } else { (a, b) };
+        self.c.circle(small, mid, 2.0, self.ink.off);
+        self.c.circle(big, mid, 5.0, if on { self.ink.lit } else { self.ink.muted });
+    }
+
+    fn title(&mut self) {
+        let ink = self.ink;
+        for (y, row) in LOGO.iter().enumerate() {
+            for x in (0..13).filter(|x| row >> x & 1 == 1) {
+                let at = |v: f32| v * 5.0 * 20.0 / 64.0;
+                self.c.circle(24.0 + at(x as f32 - 6.0), TITLE / 2.0 + at(y as f32 - 3.5), 0.85, ink.lit);
+            }
+        }
+        self.say(42.0, TITLE / 2.0, "Cal - PerfDiag", ink.text);
+        let w = self.clip.w;
+        for (act, x) in [(Act::Minimise, w - 84.0), (Act::Close, w - 42.0)] {
+            let r = Rect::new(x, 0.0, 42.0, TITLE);
+            let hot = self.put(act, r, false);
+            if hot {
+                self.c.fill(r, ink.hover);
+            }
+            let (cx, cy, k) = (x + 21.0, TITLE / 2.0, if hot { ink.strong } else { ink.soft });
+            if act == Act::Close {
+                self.c.line(&[(cx - 4.5, cy - 4.5), (cx + 4.5, cy + 4.5)], 1.0, k);
+                self.c.line(&[(cx + 4.5, cy - 4.5), (cx - 4.5, cy + 4.5)], 1.0, k);
+            } else {
+                self.c.rule(cx - 5.0, cy, 10.0, 1.0, k);
+            }
+        }
+        let tabs = [("Live", Screen::Live), ("Report", Screen::Report), ("Overlay", Screen::Overlay), ("Settings", Screen::Settings)];
+        self.c.rule(0.0, TOP - 1.0, w, 1.0, ink.line);
+        self.tabs(TITLE, 36.0, LEFT, &tabs, self.app.screen.tab());
+    }
+
+    fn tabs(&mut self, y: f32, h: f32, mut x: f32, tabs: &[(&str, Screen)], now: Screen) {
+        for (name, to) in tabs {
+            let w = font::width(Face::Text, S, name);
+            let hot = self.hit(Act::Go(*to), Rect::new(x - 4.0, y + 3.0, w + 8.0, h - 6.0));
+            let on = now == *to;
+            let ink = if hot { self.ink.strong } else if on { self.ink.text } else { self.ink.muted };
+            self.say(x, y + h / 2.0, name, ink);
+            if on {
+                self.c.rule(x, y + h - 2.0, w, 2.0, self.ink.text);
+            }
+            x += w + 22.0;
+        }
+    }
+
+    /// A menu's closed state: a line of text with a dotted arrow.
+    fn menu(&mut self, menu: Menu, r: Rect, now: &str) {
+        let open = self.app.menu == Some(menu);
+        let hot = self.hit(Act::Open(menu), r);
+        self.c.text_fit(S, r.x, r.mid(), r.w - 30.0, now, if hot { self.ink.strong } else { self.ink.text });
+        for (x, y) in [(3.0, 3.0), (6.0, 6.0), (9.0, 9.0), (12.0, 6.0), (15.0, 3.0)] {
+            let y = if open { 12.0 - y } else { y };
+            self.c.circle(r.right() - 18.0 + x, r.mid() - 6.0 + y, 1.5, self.ink.text);
+        }
+        self.c.rule(r.x, r.bottom() - 1.0, r.w, 1.0, if open { self.ink.text } else { self.ink.edge });
+    }
+
+    /// A line of dots with a spike for a handle.
+    fn slider(&mut self, slide: Slide, r: Rect) {
+        self.hit(Act::Set(slide), r);
+        let (min, max) = slide.range();
+        let now = (self.app.slide(slide) - min) as f32 / (max - min) as f32;
+        let (at, step) = ((now * 30.0).round() as i32, (r.w - 22.0) / 30.0);
+        let k = (step / 8.0).min(1.0);
+        for i in 0..=30 {
+            let tall = 3 - (i - at).abs().min(2);
+            for y in 0..tall {
+                let lit = i <= at || tall > 1;
+                let (size, ink) = if lit { (2.7, self.ink.lit) } else { (1.5, self.ink.edge) };
+                self.c.circle(r.x + 11.0 + i as f32 * step, r.y + 24.0 - (y * 8) as f32, size * k, ink);
+            }
+        }
+    }
+
+    fn slide_row(&mut self, x: f32, right: f32, y: f32, name: &str, slide: Slide, unit: &str) {
+        let mid = y + 18.0;
+        self.say(x, mid, name, self.ink.muted);
+        self.slider(slide, Rect::new(x + 98.0, y + 3.0, right - x - 98.0 - 52.0, 30.0));
+        let value = format!("{}{unit}", self.app.slide(slide));
+        self.say_right(right, mid, &value, self.ink.text);
+    }
+
+    fn live(&mut self, y: f32) {
+        let (ink, live) = (self.ink, &self.app.live);
+        if live.game.is_empty() {
+            if let (None, Some(i)) = (live.problem, self.app.skipped()) {
+                self.c.text_fit(S, LEFT, y + 9.5, WIDE, &format!("Skipping {}", live.skipped), ink.text);
+                self.say(LEFT, y + 34.0, "It was marked as not a game, so it is not measured.", ink.muted);
+                self.button(Act::Unignore(i), "This is a game");
+                return;
+            }
+            let (title, note) = match live.problem {
+                None => ("Waiting for a game", "Start one and it will show up here.".into()),
+                Some(Problem::NeedsAdmin) => {
+                    self.button(Act::Allow, "Restart as admin");
+                    ("Admin rights needed", "Windows only shares frame times with an admin.".into())
+                }
+                Some(Problem::Failed(e)) => ("Frame timing did not start", format!("Windows gave error {e}. Try restarting the PC."))
+            };
+            self.say(LEFT, y + 9.5, title, ink.text);
+            self.say(LEFT, y + 34.0, &note, ink.muted);
+            return;
+        }
+        self.c.text_fit(S, LEFT, y + 9.5, 230.0, &live.game, ink.text);
+        let state = if live.recording { format!("Recording, {}", clock(live.seconds)) } else { "Not recording".into() };
+        self.say_right(RIGHT, y + 9.5, &state, ink.muted);
+        if self.app.covered() {
+            self.say(LEFT, y + 32.0, "Overlay hidden. Set the game to borderless.", ink.muted);
+        }
+        let fps = &live.values[0];
+        self.big(104.0, LEFT, y + 88.0, fps);
+        self.say(LEFT + 12.0 + font::width(Face::Dots, 104.0, fps), y + 116.0, "FPS", ink.muted);
+        for (x, &n) in live.history.iter().enumerate() {
+            self.column(x, y + 153.0, n as usize, ink.muted);
+        }
+        self.c.text(Face::Text, 12.0, LEFT, y + 247.0, "Last 30 seconds", ink.muted);
+        for (i, [name, value, note]) in live.rows.iter().enumerate() {
+            let y = y + 274.0 + i as f32 * 36.0;
+            self.rule(y);
+            self.say(LEFT, y + 18.0, name, ink.muted);
+            self.say(LEFT + 130.0, y + 18.0, value, ink.text);
+            self.say_right(RIGHT, y + 18.0, note, ink.muted);
+        }
+        self.button(Act::Record, if live.recording { "Stop recording" } else { "Start recording" });
+        let last = "Not a game";
+        self.word(Act::NotGame, RIGHT - font::width(Face::Text, S, last), self.end - BUTTON / 2.0, last, ink.muted);
+    }
+
+    /// One of the 60 columns in a dotted timeline.
+    fn column(&mut self, x: usize, y: f32, lit: usize, ink: u32) {
+        let k = WIDE / 600.0;
+        for row in 0..12 {
+            let (r, ink) = if row < lit { (3.6, ink) } else { (1.3, self.ink.unlit) };
+            let (cx, cy) = ((x * 10 + 5) as f32 * k, (115 - row * 10) as f32 * k);
+            self.c.circle(LEFT + cx, y + cy, r * k, ink);
+        }
+    }
+
+    fn report(&mut self, y: f32) {
+        let ink = self.ink;
+        let Some(s) = &self.app.report else {
+            self.say(LEFT, y + 9.5, "No sessions yet", ink.text);
+            self.say(LEFT, y + 34.0, "Play a game with this open to get a report.", ink.muted);
+            return;
+        };
+        self.menu(Menu::Session, Rect::new(LEFT, y, WIDE, 30.0), &s.title);
+
+        self.big(72.0, LEFT, y + 81.0, &s.average.to_string());
+        self.say(LEFT, y + 129.5, "Average FPS", ink.muted);
+        let mut right = RIGHT;
+        for (n, name) in [(s.stutters.len() as u32, "Stutters"), (s.low01, "0.1% low"), (s.low, "1% low")] {
+            let x = right - font::width(Face::Text, S, name);
+            self.big(26.0, x, y + 105.0, &n.to_string());
+            self.say(x, y + 129.5, name, ink.muted);
+            right = x - 28.0;
+        }
+
+        let top = y + 159.0;
+        let mut marks = vec![];
+        for x in 0..60 {
+            let peak = s.frame_ms[x * 10..x * 10 + 10].iter().fold(0f32, |a, &b| a.max(b));
+            // Several stutters can share a column, so it stands for the chosen or the worst one.
+            let here = s.stutters.iter().enumerate().filter(|(_, e)| e.at / 10 == x);
+            let fits = |c: Cause| self.app.why.is_none_or(|w| w == c);
+            let own = here.max_by_key(|&(i, e)| (i == self.app.picked, fits(e.cause), e.ms));
+            let shade = match own {
+                Some((i, _)) if i == self.app.picked => ink.hot,
+                Some((_, e)) if fits(e.cause) => ink.text,
+                _ => ink.calm,
+            };
+            self.column(x, top, ((peak / 6.0).round() as usize).clamp(1, 12), shade);
+            if let Some((i, _)) = own {
+                let mid = LEFT + (x * 10 + 5) as f32 * WIDE / 600.0;
+                marks.push((Act::Mark(i as u16), Rect::new((mid - 9.0).max(0.0), top, 18.0, 80.0), i == self.app.picked));
+            }
+        }
+        for (act, r, stop) in marks {
+            self.put(act, r, stop);
+        }
+        self.c.text(Face::Text, 12.0, LEFT, y + 253.0, "0:00", ink.muted);
+        let hint = "Taller is slower";
+        let x = (WIDTH - font::width(Face::Text, 12.0, hint)) / 2.0;
+        self.c.text(Face::Text, 12.0, x, y + 253.0, hint, ink.muted);
+        self.c.text_right(Face::Text, 12.0, RIGHT, y + 253.0, &clock(s.seconds), ink.muted);
+
+        let mut row = y + 276.0;
+        for (cause, count) in s.found().into_iter().take(5) {
+            let r = Rect::new(LEFT, row, WIDE, 33.0);
+            let hot = self.hit(Act::Why(cause), r);
+            let on = self.app.why.is_none_or(|w| w == cause);
+            let shade = if hot { ink.strong } else if on { ink.text } else { ink.muted };
+            self.rule(row);
+            self.say(LEFT, r.mid(), cause.name(), shade);
+            self.say_right(RIGHT, r.mid(), &count.to_string(), shade);
+            row += 33.0;
+        }
+        self.rule(row);
+        if let Some(e) = s.stutters.get(self.app.picked) {
+            self.say(LEFT, row + 24.0, &format!("{} ms frame", e.ms), ink.hot);
+            self.say_right(RIGHT, row + 24.0, &format!("at {}", clock(e.second)), ink.muted);
+            self.c.text_fit(S, LEFT, row + 47.0, WIDE, &e.note, ink.text);
+            self.c.text_fit(S, LEFT, row + 66.0, WIDE, &e.tip, ink.muted);
+        } else {
+            self.say(LEFT, row + 24.0, "No stutters in this session.", ink.text);
+        }
+        let x = self.button(Act::Go(Screen::Details), "Details");
+        let text = match self.app.exported {
+            None => "Export",
+            Some(true) => "Exported",
+            Some(false) => "Could not export here",
+        };
+        self.word(Act::Export, x + 20.0, self.end - BUTTON / 2.0, text, ink.muted);
+    }
+
+    fn details(&mut self, y: f32) {
+        let ink = self.ink;
+        let x = self.word(Act::Go(Screen::Report), LEFT, y + 15.0, "Back", ink.muted);
+        self.say(x + 12.0, y + 15.0, "Details", ink.text);
+        let Some(s) = &self.app.report else { return };
+        let (at, second) = s.stutters.get(self.app.picked).map_or((0, 0), |e| (e.at, e.second));
+        self.say_right(RIGHT, y + 15.0, &format!("Values at {}", clock(second)), ink.muted);
+        let (left, wide) = (LEFT + 80.0, WIDE - 130.0);
+        for (i, ((name, unit), lane)) in LANES.iter().zip(&s.lanes).enumerate() {
+            let top = y + 46.5 + i as f32 * 39.0;
+            self.say(LEFT, top + 13.0, name, ink.muted);
+            self.c.rule(left, top + 25.0, wide, 1.0, ink.line);
+            let place = |i: usize| left + i as f32 / (SAMPLES - 1) as f32 * wide;
+            let points: Vec<_> =
+                lane.iter().enumerate().filter(|v| !v.1.is_nan()).map(|(i, v)| (place(i), top + 25.0 - v.clamp(0.0, 100.0) / 4.0)).collect();
+            if points.len() > 1 {
+                self.c.line(&points, 1.1, ink.soft);
+            }
+            self.c.line(&[(place(at), top), (place(at), top + 26.0)], 1.0, ink.hot);
+            let value = if lane[at].is_nan() { "n/a".into() } else { format!("{:.0}{unit}", lane[at]) };
+            self.say_right(RIGHT, top + 13.0, &value, ink.text);
+        }
+        let head = ["Cause", "Evidence", "Match"];
+        let y = self.table(y + 251.0, &[0.0, 0.4, 0.8], &head, s.evidence.iter().take(4).map(|r| &r[..]));
+        let head = ["Unusual app", "Usual", "Peak", "RAM"];
+        self.table(y + 14.0, &[0.0, 0.4, 0.6, 0.8], &head, s.apps.iter().take(2).map(|r| &r[..]));
+    }
+
+    fn table<'s>(&mut self, mut y: f32, cols: &[f32], head: &[&str], rows: impl Iterator<Item = &'s [String]>) -> f32 {
+        for (at, s) in cols.iter().zip(head) {
+            self.c.text(Face::Text, 12.0, LEFT + at * WIDE, y + 15.5, s, self.ink.muted);
+        }
+        y += 32.0;
+        for row in rows {
+            self.rule(y);
+            for (i, (at, s)) in cols.iter().zip(row).enumerate() {
+                let end = cols.get(i + 1).unwrap_or(&1.0);
+                self.c.text_fit(S, LEFT + at * WIDE, y + 17.0, (end - at) * WIDE - 8.0, s, self.ink.text);
+            }
+            y += 34.0;
+        }
+        y
+    }
+
+    /// The overlay over a drawn game scene, where it can be dragged.
+    fn preview(&mut self, y: f32) {
+        let r = Rect::new(LEFT, y, WIDE, 150.0);
+        let k = self.c.scale;
+        scene(self.c, r);
+
+        let area = r.grow(-8.0);
+        self.f.area = area;
+        let cfg = self.app.cfg();
+        if let Some(plan) = Plan::new(cfg, self.app.preview()) {
+            let want = (cfg.size as f32 * 0.85).min(24.0);
+            // Leave room on every side, so the overlay can always be dragged both ways.
+            let em = want.min(area.h * 0.78 / plan.h).min(area.w * 0.85 / plan.w);
+            let block = plan.draw(cfg, self.app.preview(), em, k);
+            let (w, h) = (plan.w * em, plan.h * em);
+            let x = area.x + (area.w - w) * cfg.x as f32 / 100.0;
+            let y = area.y + (area.h - h) * cfg.y as f32 / 100.0;
+            let moving = self.app.press == Some(Act::Move);
+            if moving && cfg.x == 50 {
+                self.c.rule(LEFT + WIDE / 2.0, r.y, 1.0, r.h, 0xb9c4ca);
+            }
+            if moving && cfg.y == 50 {
+                self.c.rule(LEFT, r.mid(), WIDE, 1.0, 0xb9c4ca);
+            }
+            self.c.blit(&block, (x * k).round() as i32, (y * k).round() as i32, cfg.seen as u32 * 255 / 100);
+            self.f.block = Rect::new(x, y, w, h);
+            if self.hit(Act::Move, self.f.block) || moving {
+                self.c.frame(self.f.block.grow(1.0), 4.0, 1.0, 0xf4f4f4);
+            }
+        }
+        self.c.corners(r, 4.0, self.ink.back);
+    }
+
+    /// Starts a scrolling list. Returns where its first row goes.
+    fn begin_list(&mut self, r: Rect, height: f32) -> f32 {
+        self.f.list = r;
+        self.f.list_h = height;
+        self.clip_to(r.meet(&self.f.body));
+        r.y - self.app.list_scroll.clamp(0.0, (height - r.h).max(0.0))
+    }
+
+    fn end_list(&mut self, first: f32) {
+        let (r, h) = (self.f.list, self.f.list_h);
+        if h > r.h + 0.5 {
+            let bar = Rect::new(r.right() - 8.0, r.y + (r.y - first) / h * r.h, 8.0, r.h * r.h / h);
+            let hot = self.put(Act::Scroll, bar, false) || self.app.press == Some(Act::Scroll);
+            let shade = if hot { self.ink.calm } else { self.ink.edge };
+            self.c.round(Rect::new(r.right() - 4.0, bar.y, 3.0, bar.h), 1.5, shade, 255);
+        }
+        self.clip_to(self.f.body);
+    }
+
+    fn overlay(&mut self, y: f32) {
+        let ink = self.ink;
+        let blocked = self.app.blocked().filter(|_| self.app.opts.show);
+        let name = match blocked {
+            Some(guard) => &format!("Off, as {guard} may object. Show anyway?"),
+            None if self.app.covered() => "On, but this game needs borderless mode",
+            None => "Show overlay in games",
+        };
+        self.toggle(Act::Show, Rect::new(LEFT, y, WIDE, 30.0), name, self.app.opts.show && blocked.is_none());
+        self.preview(y + 40.0);
+
+        let presets = &self.app.opts.presets;
+        let extra = self.f.body_h - (HEIGHT - TOP);
+        let full = presets.len() as f32 * PRESET_ROW;
+        let list = Rect::new(LEFT, y + 202.0, WIDE, full.min(5.0 * PRESET_ROW + extra));
+        let first = self.begin_list(list, full);
+        for (i, p) in presets.iter().enumerate() {
+            let r = Rect::new(LEFT, first + i as f32 * PRESET_ROW, WIDE, PRESET_ROW);
+            let on = i == self.app.opts.current;
+            self.rule(r.y);
+            let hot = self.put(Act::Preset(i as u16), r, on);
+            self.mark(LEFT + 7.0, r.mid(), on);
+            let shade = if hot { ink.strong } else { ink.text };
+            let own = i >= BUILT_IN.len();
+            self.c.text_fit(S, LEFT + 24.0, r.mid(), if own { 180.0 } else { 100.0 }, &p.name, shade);
+            let x = if own { LEFT + 216.0 } else { LEFT + 130.0 };
+            self.say(x, r.mid(), BUILT_IN.get(i).map_or("Your own", |b| b.1), ink.muted);
+        }
+        self.end_list(first);
+
+        let y = list.bottom();
+        self.rule(y);
+        self.say(LEFT, y + 26.0, "Position", ink.muted);
+        let place = self.app.place().map_or("Custom spot", |p| PLACES[p as usize]);
+        self.menu(Menu::Place, Rect::new(LEFT + 98.0, y + 11.0, WIDE - 98.0, 30.0), place);
+        self.slide_row(LEFT, RIGHT, y + 44.0, "Size", Slide::Size, " px");
+        self.slide_row(LEFT, RIGHT, y + 80.0, "Visibility", Slide::Seen, "%");
+        let x = self.button(Act::Edit, "Edit font, colours and layout");
+        self.word(Act::New, x + 20.0, self.end - BUTTON / 2.0, "New preset", ink.muted);
+    }
+
+    fn toggle(&mut self, act: Act, r: Rect, name: &str, on: bool) {
+        let hot = self.hit(act, r);
+        self.say(r.x, r.mid(), name, if hot { self.ink.strong } else { self.ink.text });
+        self.switch(r.right(), r.mid(), on);
+    }
+
+    fn editor(&mut self, y: f32) {
+        let ink = self.ink;
+        let mid = y + 15.0;
+        let x = self.say(LEFT, mid, "Preset", ink.muted) + 12.0;
+        let name = &self.app.preset().name;
+        if self.app.own_preset() {
+            let r = Rect::new(x, y, RIGHT - x, 30.0);
+            let typing = self.app.focus == Some(Act::Name);
+            self.put(Act::Name, r, true);
+            self.say(x, mid, name, ink.text);
+            self.c.rule(x, y + 29.0, r.w, 1.0, if typing { ink.text } else { ink.edge });
+            if typing {
+                let before: String = name.chars().take(self.app.caret).collect();
+                let at = x + font::width(Face::Text, S, &before);
+                self.c.fill(Rect::new(at, mid - 9.0, 1.0, 18.0), ink.text);
+            }
+        } else {
+            self.say(x, mid, name, ink.text);
+        }
+        self.preview(y + 40.0);
+        let y = y + 202.0;
+        self.c.rule(LEFT, y + 29.0, WIDE, 1.0, ink.line);
+        let tabs =
+            [("Text", Screen::Text), ("Colours", Screen::Colours), ("Layout", Screen::Layout), ("Readings", Screen::Readings)];
+        self.tabs(y, 30.0, LEFT, &tabs, self.app.screen);
+        let y = y + 34.0;
+        match self.app.screen {
+            Screen::Text => self.lettering(y),
+            Screen::Colours => self.colours(y),
+            Screen::Layout => self.layout(y),
+            _ => self.readings(y),
+        }
+        let x = self.button(Act::Save, "Save");
+        let mid = self.end - BUTTON / 2.0;
+        self.word(Act::Cancel, x + 20.0, mid, "Cancel", ink.muted);
+        let last = if self.app.own_preset() { "Delete" } else { "Reset" };
+        self.word(Act::ResetOrDelete, RIGHT - font::width(Face::Text, S, last), mid, last, ink.muted);
+    }
+
+    fn readings(&mut self, y: f32) {
+        let ink = self.ink;
+        let cfg = *self.app.cfg();
+        let r = Rect::new(LEFT, y, WIDE, self.end - BUTTON - 12.0 - y);
+        let first = self.begin_list(r, READINGS as f32 * LIST_ROW);
+        for (i, id) in cfg.order.into_iter().enumerate() {
+            let row = Rect::new(LEFT, first + i as f32 * LIST_ROW, WIDE - 12.0, LIST_ROW);
+            if self.app.press == Some(Act::Grip(id)) {
+                self.c.fill(row, ink.hover);
+            }
+            let hot = self.hit(Act::Grip(id), Rect::new(row.x, row.y, 26.0, row.h));
+            let shade = if hot { ink.text } else { ink.calm };
+            for (x, y) in [(2.5, -5.0), (7.5, -5.0), (2.5, 0.0), (7.5, 0.0), (2.5, 5.0), (7.5, 5.0)] {
+                self.c.circle(row.x + x, row.mid() + y, 1.4, shade);
+            }
+            let on = cfg.shows(id);
+            let hot = self.hit(Act::Flip(id), Rect::new(row.x + 28.0, row.y, row.w - 28.0, row.h));
+            let shade = if hot { ink.strong } else if on { ink.text } else { ink.muted };
+            self.say(row.x + 28.0, row.mid(), READING[id as usize].0, shade);
+            self.switch(row.right(), row.mid(), on);
+        }
+        self.end_list(first);
+    }
+
+    fn colours(&mut self, y: f32) {
+        let ink = self.ink;
+        let now = self.app.cfg().colours;
+        self.say(LEFT, y + 17.0, "Theme", ink.muted);
+        let mut x = LEFT + 98.0;
+        for (i, (name, set)) in THEMES.iter().enumerate() {
+            let shade = if *set == now { ink.strong } else { ink.muted };
+            x = self.word(Act::Style(i as u8), x, y + 17.0, name, shade) + 20.0;
+        }
+        for (row, name) in COLOUR_NAMES.iter().enumerate() {
+            let mid = y + 34.0 + row as f32 * 32.0 + 16.0;
+            self.say(LEFT, mid, name, ink.muted);
+            let set = if row == BACK { DARKS } else { LIGHTS };
+            let mut known = false;
+            for (i, rgb) in set.into_iter().enumerate() {
+                let x = LEFT + 106.0 + i as f32 * 32.0;
+                let on = rgb == now[row];
+                known |= on;
+                let hot = self.hit(Act::Swatch(row as u8, i as u8), Rect::new(x - 16.0, mid - 15.0, 32.0, 30.0));
+                self.c.circle(x, mid, if on || hot { 7.0 } else { 6.0 }, rgb);
+                if row == BACK || self.app.light() {
+                    self.c.ring(x, mid, if on || hot { 7.0 } else { 6.0 }, 1.0, ink.calm);
+                }
+                if on {
+                    self.c.ring(x, mid, 11.0, 1.5, ink.lit);
+                }
+            }
+            let x = LEFT + 106.0 + 7.0 * 32.0;
+            self.hit(Act::Open(Menu::Colour(row as u8)), Rect::new(x - 16.0, mid - 15.0, 32.0, 30.0));
+            if known {
+                self.c.rule(x - 3.0, mid - 0.5, 6.0, 1.0, ink.text);
+                self.c.fill(Rect::new(x - 0.5, mid - 3.0, 1.0, 6.0), ink.text);
+            } else {
+                self.c.circle(x, mid, 7.0, now[row]);
+                self.c.ring(x, mid, 11.0, 1.5, ink.lit);
+            }
+            self.c.ring(x, mid, 7.0, 1.0, ink.calm);
+        }
+    }
+
+    fn lettering(&mut self, y: f32) {
+        let ink = self.ink;
+        let cfg = *self.app.cfg();
+        self.slide_row(LEFT, RIGHT, y, "Size", Slide::Size, " px");
+        for (i, (act, name, on)) in
+            [(Act::Bold, "Bold", cfg.bold), (Act::Outline, "Outline", cfg.outline), (Act::Labels, "Labels", cfg.labels)]
+                .into_iter()
+                .enumerate()
+        {
+            self.toggle(act, Rect::new(LEFT + i as f32 * 146.0, y + 39.0, 108.0, 30.0), name, on);
+        }
+        self.rule(y + 75.0);
+        let r = Rect::new(LEFT, y + 76.0, WIDE, self.end - BUTTON - 12.0 - y - 76.0);
+        let names = ["Cal Dots", "Cal Plain"].into_iter().chain(self.app.fonts.iter().map(String::as_str));
+        let first = self.begin_list(r, (self.app.fonts.len() + 2) as f32 * LIST_ROW);
+        let now = self.app.font();
+        for (i, name) in names.enumerate() {
+            let row = Rect::new(LEFT, first + i as f32 * LIST_ROW, WIDE - 12.0, LIST_ROW);
+            let on = now == Some(i);
+            // Tab stops at the chosen one, and the arrow keys choose another.
+            let stop = i == now.unwrap_or(0);
+            if !stop && (row.bottom() < r.y || row.y > r.bottom()) {
+                continue;
+            }
+            let hot = self.put(Act::Font(i as u16), row, stop);
+            self.mark(LEFT + 7.0, row.mid(), on);
+            let shade = if hot || on { ink.strong } else { ink.soft };
+            self.c.text_fit(S, LEFT + 24.0, row.mid(), row.w - 30.0, name, shade);
+        }
+        self.end_list(first);
+    }
+
+    fn layout(&mut self, y: f32) {
+        let rows = [
+            ("Columns", Slide::Columns, ""),
+            ("Spacing", Slide::Gap, " px"),
+            ("Padding", Slide::Pad, " px"),
+            ("Corners", Slide::Round, " px"),
+            ("Background", Slide::Back, "%"),
+            ("Visibility", Slide::Seen, "%"),
+        ];
+        for (i, (name, slide, unit)) in rows.into_iter().enumerate() {
+            self.slide_row(LEFT, RIGHT, y + i as f32 * 36.0, name, slide, unit);
+        }
+    }
+
+    fn settings(&mut self, y: f32) {
+        let ink = self.ink;
+        let o = &self.app.opts;
+        self.toggle(Act::Auto, Rect::new(LEFT, y, WIDE, 44.0), "Record games automatically", o.auto);
+        let mut y = y + 44.0;
+        let menus = [
+            ("Stutter sensitivity", Menu::Sensitivity, SENSITIVITY[o.sensitivity as usize]),
+            ("Keep sessions", Menu::Keep, KEEP[o.keep as usize]),
+            ("Theme", Menu::Theme, THEME[o.theme as usize]),
+        ];
+        for (name, menu, now) in menus {
+            self.rule(y);
+            self.say(LEFT, y + 22.0, name, ink.text);
+            self.menu(menu, Rect::new(RIGHT - 160.0, y + 7.0, 160.0, 30.0), now);
+            y += 44.0;
+        }
+        for (i, name) in SHORTCUTS.iter().enumerate() {
+            self.rule(y);
+            self.say(LEFT, y + 22.0, name, ink.text);
+            let listening = self.app.listening == Some(i as u8);
+            let taken = self.app.taken[i];
+            let text = match () {
+                _ if listening => "Press the new keys".into(),
+                _ if taken => format!("{}, in use", o.keys[i].name()),
+                _ => o.keys[i].name(),
+            };
+            let shade = if listening { ink.strong } else if taken { ink.hot } else { ink.muted };
+            self.word(Act::Shortcut(i as u8), RIGHT - font::width(Face::Text, S, &text), y + 22.0, &text, shade);
+            y += 44.0;
+        }
+        self.rule(y);
+        self.say(LEFT, y + 22.0, "Ignored apps", ink.text);
+        let text = match o.ignored.len() {
+            0 => "None".into(),
+            1 => "1 app".into(),
+            n => format!("{n} apps"),
+        };
+        self.word(Act::Go(Screen::Ignored), RIGHT - font::width(Face::Text, S, &text), y + 22.0, &text, ink.muted);
+        y += 44.0;
+        // Not built yet, so it stays faint.
+        self.rule(y);
+        self.say(LEFT, y + 22.0, "Settings per game", ink.faint);
+        self.say_right(RIGHT, y + 22.0, "Not ready yet", ink.faint);
+        self.say(LEFT, self.end - 9.5, concat!("Version ", env!("CARGO_PKG_VERSION")), ink.muted);
+        if self.app.cannot_save {
+            self.say_right(RIGHT, self.end - 9.5, "This folder is read-only, so settings are not saved", ink.hot);
+        }
+    }
+
+    fn ignored(&mut self, y: f32) {
+        let ink = self.ink;
+        // The Settings tab above is also a way back, so only this one takes part in the Tab order.
+        let x = self.say(LEFT, y + 15.0, "Ignored apps", ink.text);
+        let names = &self.app.opts.ignored;
+        if names.is_empty() {
+            self.say(LEFT, y + 46.0, "Nothing here. Press \"Not a game\" on the Live tab", ink.muted);
+            self.say(LEFT, y + 65.0, "when an ordinary app shows up as a game.", ink.muted);
+            return;
+        }
+        self.say(x + 12.0, y + 15.0, "Click one to treat it as a game again", ink.muted);
+        let full = names.len() as f32 * PRESET_ROW;
+        let list = Rect::new(LEFT, y + 40.0, WIDE, full.min(self.end - y - 40.0));
+        let first = self.begin_list(list, full);
+        for (i, name) in names.iter().enumerate() {
+            let r = Rect::new(LEFT, first + i as f32 * PRESET_ROW, WIDE - 12.0, PRESET_ROW);
+            self.rule(r.y);
+            let hot = self.hit(Act::Unignore(i as u16), r);
+            self.c.text_fit(S, LEFT, r.mid(), 300.0, name, if hot { ink.strong } else { ink.text });
+            self.say_right(r.right(), r.mid(), "Remove", if hot { ink.strong } else { ink.muted });
+        }
+        self.end_list(first);
+    }
+
+    fn popup(&mut self, menu: Menu, bottom: f32) {
+        let ink = self.ink;
+        let Some(from) = self.f.hits.iter().find(|h| h.act == Act::Open(menu)).map(|h| h.r) else { return };
+        let items: Vec<&str> = match menu {
+            Menu::Session => self.app.entries.iter().map(String::as_str).collect(),
+            Menu::Sensitivity => SENSITIVITY.to_vec(),
+            Menu::Keep => KEEP.to_vec(),
+            Menu::Theme => THEME.to_vec(),
+            Menu::Place | Menu::Colour(_) => vec![],
+        };
+        let (x, w, h) = match menu {
+            Menu::Place => (from.x, from.w, 118.0),
+            Menu::Colour(_) => (LEFT, WIDE, 132.0),
+            _ => (from.x, from.w, items.len() as f32 * BUTTON + 12.0),
+        };
+        // Opens upwards when there is no room below.
+        let below = from.bottom() + 6.0;
+        let y = if below + h > bottom - 6.0 { (from.y - 6.0 - h).max(6.0) } else { below };
+        let r = Rect::new(x, y, w, h);
+        self.c.shadow(r);
+        self.c.round(r, 3.0, ink.popup, 255);
+        self.put(Act::Nothing, r, false);
+        match menu {
+            Menu::Place => {
+                let inner = r.grow(-8.0);
+                self.c.frame(inner, 3.0, 1.0, ink.edge);
+                let now = self.app.place();
+                for i in 0..9u8 {
+                    let (w, h) = (inner.w / 3.0, inner.h / 3.0);
+                    let cell = Rect::new(inner.x + (i % 3) as f32 * w, inner.y + (i / 3) as f32 * h, w, h);
+                    if self.hit(Act::Pick(menu, i), cell) {
+                        self.c.round(cell.grow(-2.0), 3.0, ink.hover, 255);
+                    }
+                    self.mark(cell.x + w / 2.0, cell.mid(), now == Some(i));
+                }
+            }
+            Menu::Colour(row) => {
+                let rgb = self.app.cfg().colours[row as usize];
+                self.c.circle(r.x + 17.0, r.y + 18.0, 6.0, rgb);
+                self.c.ring(r.x + 17.0, r.y + 18.0, 6.0, 1.0, ink.calm);
+                self.say(r.x + 32.0, r.y + 18.0, COLOUR_NAMES[row as usize], ink.text);
+                self.say_right(r.right() - 12.0, r.y + 18.0, &format!("#{rgb:06X}"), ink.muted);
+                let rows = [("Hue", Slide::Hue, "°"), ("Strength", Slide::Strength, "%"), ("Brightness", Slide::Light, "%")];
+                for (i, (name, slide, unit)) in rows.into_iter().enumerate() {
+                    self.slide_row(r.x + 12.0, r.right() - 12.0, r.y + 30.0 + i as f32 * 30.0, name, slide, unit);
+                }
+            }
+            _ => {
+                let now = match menu {
+                    Menu::Session => self.app.session,
+                    Menu::Sensitivity => self.app.opts.sensitivity as usize,
+                    Menu::Keep => self.app.opts.keep as usize,
+                    _ => self.app.opts.theme as usize,
+                };
+                for (i, name) in items.into_iter().enumerate() {
+                    let row = Rect::new(r.x, r.y + 6.0 + i as f32 * BUTTON, r.w, BUTTON);
+                    if self.hit(Act::Pick(menu, i as u8), row) {
+                        self.c.fill(row, ink.hover);
+                    }
+                    self.mark(row.x + 18.0, row.mid(), i == now);
+                    let shade = if i == now { ink.strong } else { ink.soft };
+                    self.c.text_fit(S, row.x + 34.0, row.mid(), row.w - 44.0, name, shade);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(app: &mut App, height: f32) -> Canvas {
+        let scale = 1.25;
+        let mut c = Canvas::new((WIDTH * scale) as i32, (height * scale) as i32, scale, Some(back(app)));
+        app.frame = draw(app, &mut c);
+        c
+    }
+
+    fn start() -> App {
+        let mut app = App::sample(Options::default());
+        show(&mut app, HEIGHT);
+        app
+    }
+
+    fn spot(app: &App, act: Act) -> (f32, f32) {
+        let h = app.frame.hits.iter().rev().find(|h| h.act == act).unwrap_or_else(|| panic!("{act:?} is not on screen"));
+        (h.r.x + h.r.w / 2.0, h.r.mid())
+    }
+
+    fn click(app: &mut App, act: Act) {
+        let (x, y) = spot(app, act);
+        assert_eq!(app.hit(x, y), Some(act), "something covers {act:?}");
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+        show(app, HEIGHT);
+    }
+
+    fn drag(app: &mut App, act: Act, dx: f32, dy: f32) {
+        let (x, y) = spot(app, act);
+        app.pointer_down(x, y);
+        app.pointer_move(x + dx, y + dy);
+        show(app, HEIGHT);
+        app.pointer_up(x + dx, y + dy);
+        show(app, HEIGHT);
+    }
+
+    #[test]
+    fn every_screen_draws_at_every_size() {
+        use Screen::*;
+        for screen in [Live, Report, Details, Overlay, Readings, Text, Colours, Layout, Settings, Ignored] {
+            for (theme, height) in [(0, HEIGHT), (1, 300.0), (0, 1400.0)] {
+                let mut app = App::sample(Options { theme, ..Options::default() });
+                app.act(Act::Go(screen));
+                let c = show(&mut app, height);
+                let plain = 0xff00_0000 | back(&app);
+                assert!(c.px.iter().filter(|p| **p != plain).count() > 500, "{screen:?}");
+                for h in &app.frame.hits {
+                    assert!(h.r.x >= 0.0 && h.r.right() <= WIDTH, "{:?} leaves the window", h.act);
+                }
+                if height == HEIGHT {
+                    assert_eq!(app.frame.body_h, app.frame.body.h, "{screen:?} should not scroll");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_user_sees_sensible_screens() {
+        use Screen::*;
+        for screen in [Live, Report, Details, Overlay, Settings, Ignored] {
+            let mut app = App::new(Options::default());
+            app.act(Act::Go(screen));
+            show(&mut app, HEIGHT);
+            app.live.problem = Some(Problem::NeedsAdmin);
+            show(&mut app, HEIGHT);
+            assert_eq!(app.frame.hits.iter().any(|h| h.act == Act::Allow), screen == Live);
+        }
+    }
+
+    #[test]
+    fn hundreds_of_stutters_and_missing_readings_still_draw() {
+        let mut app = start();
+        let mut s = sample::sessions().remove(0);
+        s.lanes[2] = vec![f32::NAN; SAMPLES];
+        s.stutters = (0..700)
+            .map(|i| {
+                let (cause, note) = (CAUSES[i % 9], "A very long explanation that does not fit in the window at all".repeat(2));
+                Stutter { at: i * 599 / 699, second: i as u32, cause, ms: 40 + i as u32 % 50, note, tip: String::new() }
+            })
+            .collect();
+        app.set_report(Some(s));
+        show(&mut app, HEIGHT);
+        assert_eq!(app.frame.body_h, app.frame.body.h);
+        click(&mut app, Act::Why(Cause::Ram));
+        app.focus = Some(Act::Mark(app.picked as u16));
+        for _ in 0..699 {
+            app.key(Key::Right);
+        }
+        show(&mut app, HEIGHT);
+        assert_eq!((app.picked, app.focus), (699, Some(Act::Mark(699))));
+        click(&mut app, Act::Go(Screen::Details));
+    }
+
+    #[test]
+    fn a_skipped_game_is_explained_and_can_be_brought_back() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Live));
+        click(&mut app, Act::NotGame);
+        assert_eq!(app.opts.ignored, ["sample.exe"]);
+        app.live = Live { skipped: "Sample.exe".into(), ..Default::default() };
+        show(&mut app, HEIGHT);
+        app.wants.orders = false;
+        click(&mut app, Act::Unignore(0));
+        assert!(app.opts.ignored.is_empty() && app.wants.orders && app.skipped().is_none());
+        assert!(app.frame.hits.iter().all(|h| !matches!(h.act, Act::Unignore(_))));
+    }
+
+    #[test]
+    fn a_game_that_covers_the_overlay_is_explained() {
+        let mut app = start();
+        let differs = |app: &mut App, screen| {
+            app.act(Act::Go(screen));
+            app.live.exclusive = false;
+            let before = show(app, HEIGHT).px;
+            app.live.exclusive = true;
+            before != show(app, HEIGHT).px
+        };
+        assert!(differs(&mut app, Screen::Live) && differs(&mut app, Screen::Overlay));
+        assert!(app.covered());
+        app.opts.show = false;
+        assert!(!app.covered() && !differs(&mut app, Screen::Live), "an overlay that is off is not missed");
+        (app.opts.show, app.live.guard) = (true, Some("Riot Vanguard"));
+        assert!(!app.covered(), "the anti-cheat is the reason then");
+    }
+
+    #[test]
+    fn the_shortcut_only_hides_an_overlay_that_is_on_screen() {
+        let mut app = start();
+        (app.opts.show, app.live.front, app.live.guard) = (true, false, None);
+        app.show_key();
+        assert!(app.opts.show, "nothing was on screen, so nothing may be switched off");
+        app.live.front = true;
+        assert!(app.overlay_on());
+        app.show_key();
+        assert!(!app.opts.show);
+        app.show_key();
+        assert!(app.overlay_on());
+        app.live.guard = Some("Riot Vanguard");
+        app.show_key();
+        assert!(app.opts.show && app.opts.allowed.is_empty(), "allowing it takes a click in the app");
+    }
+
+    #[test]
+    fn a_strict_anti_cheat_keeps_the_overlay_off_until_allowed() {
+        let mut app = start();
+        assert!(app.overlay_on());
+        app.live.guard = Some("Riot Vanguard");
+        assert!(!app.overlay_on());
+        click(&mut app, Act::Go(Screen::Overlay));
+        click(&mut app, Act::Show);
+        assert!(app.overlay_on() && app.opts.allowed == ["sample.exe"]);
+        app.live.exe = "other.exe".into();
+        assert!(!app.overlay_on(), "allowing one game must not allow the next");
+        app.live.guard = None;
+        app.live.front = false;
+        assert!(!app.overlay_on());
+    }
+
+    #[test]
+    fn apps_can_be_ignored_and_brought_back() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Live));
+        click(&mut app, Act::NotGame);
+        click(&mut app, Act::NotGame);
+        assert_eq!((app.opts.ignored.as_slice(), app.wants.orders), (&["sample.exe".to_string()][..], true));
+        click(&mut app, Act::Go(Screen::Settings));
+        click(&mut app, Act::Go(Screen::Ignored));
+        click(&mut app, Act::Unignore(0));
+        assert!(app.opts.ignored.is_empty());
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn a_short_window_scrolls() {
+        let mut app = start();
+        show(&mut app, 400.0);
+        assert!(app.frame.hits.iter().all(|h| h.act != Act::Go(Screen::Details) || h.r.y > 400.0));
+        app.wheel(200.0, 200.0, 9999.0);
+        show(&mut app, 400.0);
+        let (x, y) = spot(&app, Act::Go(Screen::Details));
+        assert_eq!(app.hit(x, y), Some(Act::Go(Screen::Details)));
+        app.wheel(200.0, 200.0, -9999.0);
+        assert_eq!(app.scroll, 0.0);
+    }
+
+    #[test]
+    fn report_controls_work() {
+        let mut app = start();
+        click(&mut app, Act::Why(Cause::VideoMemory));
+        assert_eq!((app.why, app.picked), (Some(Cause::VideoMemory), 4));
+        click(&mut app, Act::Mark(2));
+        assert_eq!((app.why, app.picked), (None, 2));
+        click(&mut app, Act::Open(Menu::Session));
+        click(&mut app, Act::Pick(Menu::Session, 2));
+        assert_eq!((app.session, app.menu, app.wants.load), (2, None, Some(2)));
+        app.set_report(sample::sessions().pop());
+        show(&mut app, HEIGHT);
+        assert!(app.picked < app.report.as_ref().unwrap().stutters.len());
+        click(&mut app, Act::Go(Screen::Details));
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Report);
+    }
+
+    #[test]
+    fn a_menu_closes_on_a_second_click_and_on_a_click_elsewhere() {
+        let mut app = start();
+        click(&mut app, Act::Open(Menu::Session));
+        assert!(app.menu.is_some());
+        click(&mut app, Act::Open(Menu::Session));
+        assert!(app.menu.is_none());
+        click(&mut app, Act::Open(Menu::Session));
+        app.pointer_down(5.0, 640.0);
+        app.pointer_up(5.0, 640.0);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn the_overlay_can_be_dragged_and_snaps() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Overlay));
+        drag(&mut app, Act::Move, 2000.0, 2000.0);
+        assert_eq!((app.cfg().x, app.cfg().y, app.place()), (100, 100, Some(8)));
+        let room = app.frame.area.w - app.frame.block.w;
+        drag(&mut app, Act::Move, -room * 0.48, 0.0);
+        assert_eq!(app.cfg().x, 50);
+        drag(&mut app, Act::Move, -room * 0.2, 0.0);
+        assert_eq!((app.cfg().x, app.place()), (30, None));
+        click(&mut app, Act::Open(Menu::Place));
+        click(&mut app, Act::Pick(Menu::Place, 2));
+        assert_eq!((app.cfg().x, app.cfg().y), (100, 0));
+        drag(&mut app, Act::Set(Slide::Seen), -2000.0, 0.0);
+        assert_eq!(app.cfg().seen, 5);
+    }
+
+    #[test]
+    fn presets_can_be_made_changed_and_removed() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Overlay));
+        let before = app.opts.clone();
+        click(&mut app, Act::New);
+        click(&mut app, Act::Name);
+        for _ in 0..NAME_MAX {
+            app.key(Key::Backspace);
+        }
+        "Racing 漢 with a very long name".chars().for_each(|c| app.type_char(c));
+        assert_eq!(app.preset().name, "Racing  with a very ");
+        click(&mut app, Act::Go(Screen::Readings));
+        drag(&mut app, Act::Grip(0), 0.0, 65.0);
+        assert_eq!(app.cfg().order[..3], [1, 2, 0]);
+        click(&mut app, Act::Flip(4));
+        assert!(!app.cfg().shows(4));
+        assert!(!app.saved_text().contains("Racing"), "unsaved edits must not be written");
+        click(&mut app, Act::Go(Screen::Colours));
+        click(&mut app, Act::Style(1));
+        click(&mut app, Act::Swatch(6, 2));
+        assert_eq!(app.cfg().colours, [0xffffff, 0xa6dfc8, 0xb4c9eb, 0xe6c798, 0xffffff, CORAL, 0x1b2740]);
+        click(&mut app, Act::Open(Menu::Colour(1)));
+        drag(&mut app, Act::Set(Slide::Light), -2000.0, 0.0);
+        assert_eq!((app.cfg().colours[1], app.menu), (0, Some(Menu::Colour(1))));
+        click(&mut app, Act::Go(Screen::Text));
+        click(&mut app, Act::Font(1));
+        click(&mut app, Act::Labels);
+        click(&mut app, Act::Bold);
+        click(&mut app, Act::Outline);
+        click(&mut app, Act::Go(Screen::Layout));
+        drag(&mut app, Act::Set(Slide::Columns), 2000.0, 0.0);
+        assert!(app.cfg().bold && app.cfg().outline);
+        assert_eq!((app.cfg().font, app.cfg().labels, app.cfg().cols), (Font::Plain, false, 6));
+        click(&mut app, Act::Save);
+        assert!(app.saved_text().contains("Racing"));
+        click(&mut app, Act::Edit);
+        click(&mut app, Act::ResetOrDelete);
+        assert_eq!(app.opts, before);
+    }
+
+    #[test]
+    fn cancel_and_reset_put_things_back() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Overlay));
+        let before = app.opts.clone();
+        click(&mut app, Act::Edit);
+        click(&mut app, Act::Go(Screen::Readings));
+        click(&mut app, Act::Flip(0));
+        click(&mut app, Act::Cancel);
+        assert_eq!(app.opts, before);
+        click(&mut app, Act::Edit);
+        click(&mut app, Act::Go(Screen::Readings));
+        click(&mut app, Act::Flip(0));
+        click(&mut app, Act::ResetOrDelete);
+        assert_eq!(app.opts, before);
+        click(&mut app, Act::Save);
+        click(&mut app, Act::New);
+        app.opts.presets[4].name = "  ".into();
+        click(&mut app, Act::Save);
+        assert_eq!(app.preset().name, "My preset");
+        click(&mut app, Act::New);
+        assert_eq!(app.preset().name, "My preset 2");
+    }
+
+    #[test]
+    fn any_font_on_this_pc_can_be_chosen() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Overlay));
+        assert!(app.fonts.is_empty());
+        click(&mut app, Act::Edit);
+        assert!(app.screen == Screen::Text && app.fonts.len() > 5);
+        app.focus = Some(Act::Font(0));
+        app.type_char('A');
+        show(&mut app, HEIGHT);
+        let chosen = app.font().unwrap();
+        assert!(app.fonts[chosen - 2].to_lowercase().starts_with('a'));
+        assert_eq!(app.cfg().font, Font::Installed(Family::new(&app.fonts[chosen - 2]).unwrap()));
+        app.key(Key::Down);
+        show(&mut app, HEIGHT);
+        assert_eq!((app.font(), app.focus), (Some(chosen + 1), Some(Act::Font(chosen as u16 + 1))));
+        spot(&app, Act::Font(chosen as u16 + 1));
+        app.opts.presets[1].cfg.font = Font::Installed(Family::new("No Such Font").unwrap());
+        show(&mut app, HEIGHT);
+        assert_eq!(app.font(), None);
+        click(&mut app, Act::Save);
+        assert!(app.fonts.is_empty(), "the list is only kept while it is needed");
+    }
+
+    #[test]
+    fn switching_every_reading_off_is_safe() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Overlay));
+        click(&mut app, Act::Edit);
+        app.opts.presets[1].cfg.on = 0;
+        show(&mut app, HEIGHT);
+        assert!(app.frame.hits.iter().all(|h| h.act != Act::Move));
+    }
+
+    #[test]
+    fn everything_is_reachable_by_keyboard() {
+        for screen in [Screen::Live, Screen::Report, Screen::Overlay, Screen::Readings, Screen::Text, Screen::Colours, Screen::Layout, Screen::Settings] {
+            let mut app = start();
+            app.act(Act::Go(screen));
+            show(&mut app, HEIGHT);
+            let stops = app.frame.hits.iter().filter(|h| h.stop).count();
+            let mut seen: Vec<Act> = vec![];
+            for _ in 0..stops {
+                app.key(Key::Tab);
+                show(&mut app, HEIGHT);
+                let focus = app.focus.unwrap();
+                assert!(!seen.contains(&focus), "{focus:?} twice on {screen:?}");
+                let (x, y) = spot(&app, focus);
+                assert_eq!(app.hit(x, y), Some(focus), "{focus:?} is hidden on {screen:?}");
+                seen.push(focus);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_drive_menus_sliders_and_shortcuts() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Settings));
+        app.focus = Some(Act::Open(Menu::Theme));
+        app.key(Key::Enter);
+        show(&mut app, HEIGHT);
+        assert_eq!(app.focus, Some(Act::Pick(Menu::Theme, 0)));
+        app.key(Key::Down);
+        app.key(Key::Enter);
+        assert_eq!((app.opts.theme, app.focus), (1, Some(Act::Open(Menu::Theme))));
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Shortcut(1));
+        assert!(app.listen(Shortcut { mods: 0, key: b'A' }));
+        assert!(app.listen(Shortcut { mods: 6, key: b'O' }), "a key used twice is ignored");
+        assert_eq!(app.listening, Some(1));
+        assert!(app.listen(Shortcut { mods: 2, key: 0x71 }));
+        assert_eq!((app.opts.keys[1].name().as_str(), app.wants.keys), ("Ctrl + F2", true));
+        app.act(Act::Go(Screen::Overlay));
+        show(&mut app, HEIGHT);
+        app.focus = Some(Act::Set(Slide::Size));
+        app.key(Key::Right);
+        app.key(Key::Up);
+        assert_eq!(app.cfg().size, 18);
+        app.key(Key::Home);
+        assert_eq!(app.cfg().size, 10);
+    }
+
+    /// Times one full redraw: `.\build.ps1 test --release speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn speed() {
+        use Screen::*;
+        for screen in [Report, Overlay, Details, Settings] {
+            let mut app = App::sample(Options::default());
+            app.act(Act::Go(screen));
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                show(&mut app, HEIGHT);
+            }
+            println!("{screen:?}: {:.2} ms", start.elapsed().as_secs_f64() * 5.0);
+        }
+    }
+
+    /// Saves pictures of every screen: `.\build.ps1 test shots -- --ignored`
+    #[test]
+    #[ignore]
+    fn shots() {
+        use Screen::*;
+        let scale = 1.5;
+        type Set = Box<dyn Fn(&mut App)>;
+        let views: Vec<(&str, Set)> = vec![
+            ("live", Box::new(|a| a.act(Act::Go(Live)))),
+            ("live-exclusive", Box::new(|a| {
+                a.live.exclusive = true;
+                a.act(Act::Go(Live));
+            })),
+            ("live-skipped", Box::new(|a| {
+                a.opts.ignored = vec!["javaw.exe".into()];
+                a.live = crate::model::Live { skipped: "javaw.exe".into(), ..Default::default() };
+                a.act(Act::Go(Live));
+            })),
+            ("overlay-exclusive", Box::new(|a| {
+                a.live.exclusive = true;
+                a.act(Act::Go(Overlay));
+            })),
+            ("report", Box::new(|_| {})),
+            ("details", Box::new(|a| a.act(Act::Go(Details)))),
+            ("overlay", Box::new(|a| a.act(Act::Go(Overlay)))),
+            ("overlay-advanced", Box::new(|a| {
+                a.act(Act::Go(Overlay));
+                a.act(Act::Preset(0));
+                a.act(Act::Open(Menu::Place));
+            })),
+            ("readings", Box::new(|a| {
+                a.act(Act::New);
+                a.opts.presets[4].cfg.colours = THEMES[1].1;
+                (a.opts.presets[4].cfg.x, a.opts.presets[4].cfg.y, a.opts.presets[4].cfg.cols) = (100, 100, 2);
+            })),
+            ("text", Box::new(|a| {
+                a.act(Act::New);
+                a.focus = Some(Act::Font(0));
+                a.type_char('C');
+                a.act(Act::Outline);
+                a.focus = None;
+            })),
+            ("colours", Box::new(|a| {
+                a.act(Act::New);
+                a.act(Act::Go(Colours));
+                a.act(Act::Open(Menu::Colour(1)));
+            })),
+            ("layout", Box::new(|a| {
+                a.act(Act::New);
+                a.act(Act::Go(Layout));
+            })),
+            ("settings", Box::new(|a| {
+                a.act(Act::Go(Settings));
+                a.act(Act::Open(Menu::Theme));
+                a.taken[1] = true;
+            })),
+            ("light", Box::new(|a| {
+                a.opts.theme = 1;
+                a.outline = true;
+                a.focus = Some(Act::Why(Cause::Cpu));
+            })),
+        ];
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shots");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+        let mut sheet = Canvas::new(w * 5 + 96, h * 2 + 48, 1.0, Some(0x3a4a55));
+        for (i, (name, set)) in views.into_iter().enumerate() {
+            let mut app = start();
+            set(&mut app);
+            let mut c = Canvas::new(w, h, scale, Some(back(&app)));
+            draw(&app, &mut c);
+            save(&c, &folder.join(format!("{name}.png")));
+            let i = i as i32;
+            sheet.blit(&c, 16 + i % 5 * (w + 16), 16 + i / 5 * (h + 16), 255);
+        }
+        save(&sheet, &folder.join("all.png"));
+    }
+
+    fn save(c: &Canvas, to: &std::path::Path) {
+        let mut e = png::Encoder::new(std::fs::File::create(to).unwrap(), c.w as u32, c.h as u32);
+        e.set_color(png::ColorType::Rgb);
+        let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        e.write_header().unwrap().write_image_data(&rgb).unwrap();
+    }
+}

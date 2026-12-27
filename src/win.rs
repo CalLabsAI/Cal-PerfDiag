@@ -1,0 +1,713 @@
+//! The only part that talks to Windows: the main window, the overlay window and shortcuts.
+//!
+//! The overlay is an ordinary layered window that lets clicks through. Nothing here opens,
+//! reads or hooks another program, and no input is simulated.
+use crate::app::{Act, App, HEIGHT, Key, Screen, Shortcut, WIDTH};
+use crate::overlay::Plan;
+use crate::paint::{Canvas, Rect};
+use crate::capture::{Capture, NEWS, Orders};
+use crate::record::{self, Entry};
+use crate::{analyse, store, view};
+use std::{cell::RefCell, mem, ptr};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::*,
+            Shell::{IsUserAnAdmin, ShellExecuteW},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+const MAIN: PCWSTR = w!("CalPerfDiag");
+const OVER: PCWSTR = w!("CalPerfDiagOverlay");
+/// Space between the overlay and the screen edge.
+const MARGIN: f32 = 8.0;
+const MIN_HEIGHT: f32 = 300.0;
+
+struct Shell {
+    app: App,
+    main: HWND,
+    /// Null while the overlay is off, so it costs nothing.
+    over: HWND,
+    grab: Option<POINT>,
+    tracking: bool,
+    saved: String,
+    capture: Option<Capture>,
+    sessions: Vec<Entry>,
+    /// The game's window, or null.
+    game: HWND,
+    /// Whether the overlay's own shortcuts are claimed.
+    claimed: bool,
+}
+
+thread_local!(static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) });
+
+/// Runs `f` on the state. Gives `None` if Windows calls back while the state is in use,
+/// so every call that can do that must happen outside `f`.
+fn with<T>(f: impl FnOnce(&mut Shell) -> T) -> Option<T> {
+    SHELL.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// As many as fit in the session menu.
+const SESSIONS: usize = 14;
+
+fn sessions_folder() -> std::path::PathBuf {
+    store::folder().unwrap_or_default().join("sessions")
+}
+
+/// Starts this program again with admin rights. Windows asks the user first.
+fn elevate() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let path: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(exe.as_os_str()).chain([0]).collect();
+    let none = ptr::null();
+    let result = unsafe { ShellExecuteW(ptr::null_mut(), w!("runas"), path.as_ptr(), w!("--again"), none, SW_SHOWNORMAL) };
+    result as isize > 32
+}
+
+/// `--view` skips the question about admin rights, to look at old reports or to test.
+pub fn run() {
+    let has = |name: &str| std::env::args().any(|a| a == name);
+    unsafe {
+        let mut old = FindWindowW(MAIN, ptr::null());
+        for _ in 0..30 {
+            if old.is_null() || !has("--again") {
+                break;
+            }
+            // The copy that started this one is still closing.
+            Sleep(100);
+            old = FindWindowW(MAIN, ptr::null());
+        }
+        if !old.is_null() {
+            ShowWindow(old, SW_RESTORE);
+            SetForegroundWindow(old);
+            return;
+        }
+        if IsUserAnAdmin() == 0 && !has("--view") && !has("--again") && elevate() {
+            return;
+        }
+        let module = GetModuleHandleW(ptr::null());
+        let mut class: WNDCLASSEXW = mem::zeroed();
+        class.cbSize = size_of::<WNDCLASSEXW>() as u32;
+        class.hInstance = module;
+        class.hIcon = LoadIconW(module, 1 as PCWSTR);
+        class.lpfnWndProc = Some(main_proc);
+        class.lpszClassName = MAIN;
+        RegisterClassExW(&class);
+        class.lpfnWndProc = Some(over_proc);
+        class.lpszClassName = OVER;
+        RegisterClassExW(&class);
+
+        let opts = store::load();
+        let at = opts.at;
+        let height = opts.height as f32;
+        let saved = store::to_text(&opts);
+        let mut app = App::new(opts);
+        app.system_light = system_light();
+        if let Some(days) = [Some(30), Some(90), None][app.opts.keep as usize] {
+            record::prune(&sessions_folder(), days);
+        }
+        let shell = Shell {
+            app,
+            main: ptr::null_mut(),
+            over: ptr::null_mut(),
+            grab: None,
+            tracking: false,
+            saved,
+            capture: None,
+            sessions: vec![],
+            game: ptr::null_mut(),
+            claimed: false,
+        };
+        SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+        let style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (x, y) = at.unwrap_or((0, 0));
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW, MAIN, w!("Cal - PerfDiag"), style, x, y, 100, 100,
+            ptr::null_mut(), ptr::null_mut(), module, ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        with(|s| s.main = hwnd);
+        // The scaling is only known once the window is on its screen.
+        let k = scale(hwnd);
+        let known = at.map(|(x, y)| POINT { x: x + 40, y: y + 20 });
+        let on_screen = known.is_some_and(|p| !MonitorFromPoint(p, MONITOR_DEFAULTTONULL).is_null());
+        let area = screen(hwnd).rcWork;
+        let (wide, room) = ((WIDTH * k).round() as i32, area.bottom - area.top);
+        let tall = ((height * k).round() as i32).min(room);
+        let (x, y) = if on_screen {
+            (x, y.min(area.bottom - tall).max(area.top))
+        } else {
+            (area.left + (area.right - area.left - wide) / 2, area.top + (room - tall) / 2)
+        };
+        SetWindowPos(hwnd, ptr::null_mut(), x, y, wide, tall, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        dress(hwnd);
+        register_keys(hwnd);
+        list_sessions();
+        with(|s| {
+            if !s.sessions.is_empty() {
+                s.app.screen = Screen::Report;
+            }
+        });
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        with(|s| s.capture = Some(Capture::start(sessions_folder(), orders(&s.app), hwnd)));
+
+        let mut msg: MSG = mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn scale(hwnd: HWND) -> f32 {
+    (unsafe { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.0
+}
+
+fn screen(hwnd: HWND) -> MONITORINFO {
+    unsafe {
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        info
+    }
+}
+
+fn system_light() -> bool {
+    let (mut value, mut size) = (0u32, 4u32);
+    let path = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER, path, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, ptr::null_mut(),
+            (&raw mut value).cast(), &mut size,
+        )
+    };
+    read == 0 && value == 1
+}
+
+/// Rounded corners and a border that suits the theme. Older Windows versions ignore this.
+fn dress(hwnd: HWND) {
+    let light = with(|s| s.app.light()).unwrap_or(false);
+    let set = |what: i32, value: u32| unsafe {
+        DwmSetWindowAttribute(hwnd, what as u32, (&raw const value).cast(), 4);
+    };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!light));
+    set(DWMWA_BORDER_COLOR, if light { 0xc8c6c4 } else { 0x343230 });
+}
+
+fn register_keys(hwnd: HWND) {
+    let Some((keys, shown)) = with(|s| (s.app.opts.keys, s.app.overlay_on())) else { return };
+    let taken = std::array::from_fn(|i| unsafe {
+        UnregisterHotKey(hwnd, i as i32);
+        // A claimed shortcut stops working in other programs, so only claim what is useful now.
+        (i == 0 || shown) && RegisterHotKey(hwnd, i as i32, keys[i].mods as u32 | MOD_NOREPEAT, keys[i].key as u32) == 0
+    });
+    with(|s| (s.app.taken, s.claimed) = (taken, shown));
+}
+
+fn orders(app: &App) -> Orders {
+    let o = &app.opts;
+    let mut orders = Orders { auto: o.auto, sensitivity: o.sensitivity, record: app.wants.record, ..Default::default() };
+    orders.ignored.clone_from(&o.ignored);
+    orders
+}
+
+/// Reads the session list again and opens the newest one.
+fn list_sessions() {
+    with(|s| {
+        s.sessions = record::list(&sessions_folder(), SESSIONS);
+        s.app.entries = s.sessions.iter().map(|e| e.title.clone()).collect();
+        s.app.session = 0;
+        load(s, 0);
+    });
+}
+
+fn read(s: &Shell, i: usize) -> Option<record::Recording> {
+    record::decode(&std::fs::read(&s.sessions.get(i)?.path).ok()?)
+}
+
+fn load(s: &mut Shell, i: usize) {
+    let title = s.app.entries.get(i).cloned().unwrap_or_default();
+    let report = read(s, i).map(|rec| analyse::analyse(&rec, &title, s.app.opts.sensitivity));
+    s.app.set_report(report);
+}
+
+/// Saves the chosen session as tables and shows the folder.
+fn export() {
+    let folder = store::folder().unwrap_or_default().join("exports");
+    let done = with(|s| {
+        let done = read(s, s.app.session).is_some_and(|rec| record::export(&rec, &folder).is_ok());
+        s.app.exported = Some(done);
+        s.app.wants.draw = true;
+        done
+    });
+    if done == Some(true) {
+        let path: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(folder.as_os_str()).chain([0]).collect();
+        unsafe { ShellExecuteW(ptr::null_mut(), w!("open"), path.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+    }
+}
+
+/// Takes in what capture found out.
+fn hear(hwnd: HWND) {
+    let Some(Some(news)) = with(|s| s.capture.as_ref().and_then(Capture::news)) else { return };
+    let finished = news.finished;
+    let keys = with(|s| {
+        s.game = news.window as HWND;
+        s.app.live = news.live;
+        s.app.unlocked &= s.app.overlay_on();
+        // Only screens that show live figures have to be drawn again.
+        s.app.wants.draw |= matches!(s.app.screen.tab(), Screen::Live | Screen::Overlay);
+        s.app.wants.overlay = true;
+        s.claimed != s.app.overlay_on()
+    });
+    if finished {
+        list_sessions();
+        with(|s| {
+            if matches!(s.app.screen, Screen::Live | Screen::Report | Screen::Details) {
+                s.app.screen = Screen::Report;
+                s.app.menu = None;
+            }
+        });
+    }
+    if keys == Some(true) {
+        register_keys(hwnd);
+    }
+    settle();
+}
+
+/// Does what the app asked for, then saves if something changed.
+fn settle() {
+    let taken = with(|s| {
+        if s.app.wants.orders || s.app.wants.record.is_some() {
+            let orders = orders(&s.app);
+            if let Some(c) = &s.capture {
+                c.order(orders);
+            }
+        }
+        if let Some(i) = s.app.wants.load.take() {
+            load(s, i);
+        }
+        (mem::take(&mut s.app.wants), s.main)
+    });
+    let Some((wants, main)) = taken else { return };
+    if wants.export {
+        export();
+    }
+    unsafe {
+        if wants.keys {
+            register_keys(main);
+        }
+        // A minimised window has nothing to draw.
+        if (wants.draw || wants.export) && IsIconic(main) == 0 {
+            InvalidateRect(main, ptr::null(), 0);
+        }
+        if wants.overlay {
+            update_overlay();
+        }
+        if wants.minimise {
+            ShowWindow(main, SW_MINIMIZE);
+        }
+        if wants.close || wants.elevate && elevate() {
+            PostMessageW(main, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+fn save() {
+    with(|s| {
+        let text = s.app.saved_text();
+        if text != s.saved {
+            s.app.cannot_save = store::save(&text).is_err();
+            s.saved = text;
+        }
+    });
+}
+
+fn bitmap(w: i32, h: i32) -> BITMAPINFO {
+    let mut info: BITMAPINFO = unsafe { mem::zeroed() };
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h; // Top row first.
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info
+}
+
+/// Draws into a buffer that only lives for this call. Windows keeps the result.
+fn paint(hwnd: HWND) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut r: RECT = mem::zeroed();
+        GetClientRect(hwnd, &mut r);
+        let k = scale(hwnd);
+        with(|s| {
+            let mut c = Canvas::new(r.right, r.bottom, k, Some(view::back(&s.app)));
+            s.app.frame = view::draw(&s.app, &mut c);
+            let (w, h) = (c.w as u32, c.h as u32);
+            let info = bitmap(c.w, c.h);
+            SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, c.px.as_ptr().cast(), &info, DIB_RGB_COLORS);
+        });
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// Creates, redraws, moves or removes the overlay window to match the settings.
+fn update_overlay() {
+    let Some((main, over, game)) = with(|s| (s.main, s.over, s.game)) else { return };
+    // The overlay goes on the same screen as the game.
+    let home = if game.is_null() { main } else { game };
+    let k = scale(home);
+    let drawn = with(|s| {
+        let cfg = s.app.cfg();
+        if !s.app.overlay_on() {
+            return None;
+        }
+        let plan = Plan::new(cfg, &s.app.live)?;
+        let mut c = plan.draw(cfg, &s.app.live, cfg.size as f32, k);
+        let mut alpha = cfg.seen as u32 * 255 / 100;
+        if s.app.unlocked {
+            let all = Rect::new(0.0, 0.0, c.w as f32 / k, c.h as f32 / k);
+            c.frame(all, 3.0, 1.0, 0xffffff);
+            alpha = 255;
+        }
+        Some((c, alpha as u8, cfg.x as i32, cfg.y as i32, s.app.unlocked))
+    });
+    unsafe {
+        let Some((c, alpha, x, y, unlocked)) = drawn.flatten() else {
+            if !over.is_null() {
+                with(|s| s.over = ptr::null_mut());
+                DestroyWindow(over);
+            }
+            return;
+        };
+        let mut look = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if !unlocked {
+            look |= WS_EX_TRANSPARENT; // Clicks go to the game.
+        }
+        let hwnd = if over.is_null() {
+            let new = CreateWindowExW(
+                look, OVER, w!("Cal - PerfDiag overlay"), WS_POPUP, 0, 0, 1, 1,
+                ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null(),
+            );
+            with(|s| s.over = new);
+            new
+        } else {
+            SetWindowLongPtrW(over, GWL_EXSTYLE, look as isize);
+            over
+        };
+        let r = screen(home).rcMonitor;
+        let m = (MARGIN * k) as i32;
+        let place = |low: i32, high: i32, size: i32, at: i32| low + m + (high - low - 2 * m - size).max(0) * at / 100;
+        let to = POINT { x: place(r.left, r.right, c.w, x), y: place(r.top, r.bottom, c.h, y) };
+
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let mut bits = ptr::null_mut();
+        let picture = CreateDIBSection(dc, &bitmap(c.w, c.h), DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if !picture.is_null() {
+            ptr::copy_nonoverlapping(c.px.as_ptr(), bits.cast(), c.px.len());
+            let old = SelectObject(dc, picture);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let size = SIZE { cx: c.w, cy: c.h };
+            let from = POINT { x: 0, y: 0 };
+            UpdateLayeredWindow(hwnd, ptr::null_mut(), &to, &size, dc, &from, 0, &blend, ULW_ALPHA);
+            SelectObject(dc, old);
+            DeleteObject(picture);
+        }
+        DeleteDC(dc);
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+fn point(l: LPARAM) -> POINT {
+    POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 }
+}
+
+fn held(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetKeyState(key as i32) }) < 0
+}
+
+fn key_of(vk: u16) -> Option<Key> {
+    Some(match vk {
+        VK_TAB if held(VK_SHIFT) => Key::BackTab,
+        VK_TAB => Key::Tab,
+        VK_RETURN => Key::Enter,
+        VK_SPACE => Key::Space,
+        VK_ESCAPE => Key::Escape,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_DELETE => Key::Delete,
+        VK_BACK => Key::Backspace,
+        _ => return None,
+    })
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let k = scale(hwnd);
+        let at = point(lp);
+        let (x, y) = (at.x as f32 / k, at.y as f32 / k);
+        match msg {
+            // The whole window is ours to draw, including the title bar.
+            WM_NCCALCSIZE if wp != 0 => return 0,
+            WM_NCHITTEST => {
+                let mut p = at;
+                let mut r: RECT = mem::zeroed();
+                ScreenToClient(hwnd, &mut p);
+                GetClientRect(hwnd, &mut r);
+                let (x, y) = (p.x as f32 / k, p.y as f32 / k);
+                let on_control = with(|s| s.app.hit(x, y).is_some()).unwrap_or(false);
+                return match () {
+                    _ if y >= r.bottom as f32 / k - 5.0 => HTBOTTOM,
+                    _ if y < 38.0 && !on_control => HTCAPTION,
+                    _ => HTCLIENT,
+                } as LRESULT;
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lp as *mut MINMAXINFO);
+                let wide = (WIDTH * k).round() as i32;
+                info.ptMinTrackSize = POINT { x: wide, y: (MIN_HEIGHT * k) as i32 };
+                info.ptMaxTrackSize = POINT { x: wide, y: 32000 };
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp as *const RECT);
+                let new = (wp & 0xffff) as f32 / 96.0;
+                let tall = with(|s| s.app.opts.height as f32).unwrap_or(HEIGHT);
+                let (w, h) = ((WIDTH * new).round() as i32, (tall * new).round() as i32);
+                SetWindowPos(hwnd, ptr::null_mut(), r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                update_overlay();
+                return 0;
+            }
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => {
+                // Nothing is drawn while minimised, so give the memory back.
+                SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                return 0;
+            }
+            WM_SIZE => {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            WM_EXITSIZEMOVE => {
+                let mut r: RECT = mem::zeroed();
+                GetWindowRect(hwnd, &mut r);
+                with(|s| {
+                    s.app.opts.at = Some((r.left, r.top));
+                    s.app.opts.height = ((r.bottom - r.top) as f32 / k).round() as u16;
+                    s.app.wheel(0.0, 0.0, 0.0);
+                });
+                save();
+                update_overlay();
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                paint(hwnd);
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                let track = with(|s| {
+                    s.app.pointer_move(x, y);
+                    !mem::replace(&mut s.tracking, true)
+                });
+                if track == Some(true) {
+                    let size = size_of::<TRACKMOUSEEVENT>() as u32;
+                    let mut t = TRACKMOUSEEVENT { cbSize: size, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut t);
+                }
+                settle();
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                with(|s| {
+                    s.tracking = false;
+                    s.app.pointer_left();
+                });
+                settle();
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                with(|s| s.app.pointer_down(x, y));
+                settle();
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                let theme = with(|s| s.app.light());
+                with(|s| s.app.pointer_up(x, y));
+                ReleaseCapture();
+                if with(|s| s.app.light()) != theme {
+                    dress(hwnd);
+                }
+                save();
+                settle();
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                with(|s| {
+                    s.app.press = None;
+                    s.app.wants.draw = true;
+                });
+                settle();
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = at;
+                ScreenToClient(hwnd, &mut p);
+                let by = -((wp >> 16) as i16 as f32) / 120.0 * 60.0;
+                with(|s| s.app.wheel(p.x as f32 / k, p.y as f32 / k, by));
+                settle();
+                return 0;
+            }
+            WM_SETCURSOR if lp & 0xffff == HTCLIENT as isize => {
+                let hover = with(|s| s.app.press.or(s.app.hover)).flatten();
+                let shape = match hover {
+                    None | Some(Act::Nothing | Act::Scroll) => IDC_ARROW,
+                    Some(Act::Move) => IDC_SIZEALL,
+                    Some(Act::Grip(_)) => IDC_SIZENS,
+                    Some(Act::Name) => IDC_IBEAM,
+                    _ => IDC_HAND,
+                };
+                SetCursor(LoadCursorW(ptr::null_mut(), shape));
+                return 1;
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wp as u16;
+                let mods = u8::from(held(VK_MENU)) | u8::from(held(VK_CONTROL)) << 1 | u8::from(held(VK_SHIFT)) << 2;
+                let used = with(|s| s.app.listen(Shortcut { mods, key: vk as u8 })) == Some(true);
+                if !used && msg == WM_SYSKEYDOWN {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                if let (false, Some(key)) = (used, key_of(vk)) {
+                    let theme = with(|s| s.app.light());
+                    with(|s| s.app.key(key));
+                    if with(|s| s.app.light()) != theme {
+                        dress(hwnd);
+                    }
+                }
+                save();
+                settle();
+                return 0;
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp as u32) {
+                    with(|s| s.app.type_char(c));
+                    settle();
+                }
+                return 0;
+            }
+            NEWS => {
+                hear(hwnd);
+                return 0;
+            }
+            WM_HOTKEY => {
+                with(|s| {
+                    let pressed = s.app.opts.keys.get(wp).copied();
+                    if pressed.is_some_and(|p| s.app.listen(p)) {
+                        return;
+                    }
+                    match wp {
+                        0 => s.app.show_key(),
+                        1 => s.app.next_preset(),
+                        _ => s.app.toggle_lock(),
+                    }
+                });
+                save();
+                settle();
+                return 0;
+            }
+            WM_SETTINGCHANGE => {
+                let light = system_light();
+                with(|s| {
+                    s.app.system_light = light;
+                    s.app.wants.draw = true;
+                });
+                dress(hwnd);
+                settle();
+                return 0;
+            }
+            WM_DISPLAYCHANGE => {
+                update_overlay();
+                return 0;
+            }
+            WM_DESTROY => {
+                save();
+                // Closing capture waits for the recording to be saved.
+                drop(with(|s| s.capture.take()));
+                let over = with(|s| mem::replace(&mut s.over, ptr::null_mut()));
+                if let Some(over) = over.filter(|o| !o.is_null()) {
+                    DestroyWindow(over);
+                }
+                PostQuitMessage(0);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Only gets mouse messages while the overlay is unlocked.
+unsafe extern "system" fn over_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                with(|s| s.grab = Some(point(lp)));
+                return 0;
+            }
+            WM_MOUSEMOVE => {
+                let Some(Some((grab, home))) = with(|s| s.grab.map(|g| (g, if s.game.is_null() { s.main } else { s.game }))) else { return 0 };
+                let (mut cursor, mut own): (POINT, RECT) = mem::zeroed();
+                GetCursorPos(&mut cursor);
+                GetWindowRect(hwnd, &mut own);
+                let r = screen(home).rcMonitor;
+                let m = (MARGIN * scale(home)) as i32;
+                let part = |v: i32, low: i32, high: i32, size: i32| {
+                    (v - low - m) as f32 / (high - low - 2 * m - size).max(1) as f32
+                };
+                let x = part(cursor.x - grab.x, r.left, r.right, own.right - own.left);
+                let y = part(cursor.y - grab.y, r.top, r.bottom, own.bottom - own.top);
+                with(|s| s.app.move_to(x, y));
+                settle();
+                return 0;
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                if with(|s| s.grab.take()).flatten().is_some() {
+                    ReleaseCapture();
+                    save();
+                }
+                return 0;
+            }
+            WM_SETCURSOR => {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL));
+                return 1;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
