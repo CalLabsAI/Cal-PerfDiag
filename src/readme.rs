@@ -84,6 +84,12 @@ fn banner() -> Canvas {
     say(&mut c, 21.0, LEFT, 146.0, "A tiny Windows app, written entirely in Rust.", LIT);
     say(&mut c, 21.0, LEFT, 176.0, "Finds your game, records how it runs and explains its stutters.", MUTED);
     c.text_right(Face::Dots, 24.0, RIGHT, 146.0, env!("CARGO_PKG_VERSION"), LIT);
+    timeline(&mut c, 303.0);
+    c
+}
+
+/// A session as the report shows it, with one stutter chosen.
+fn timeline(c: &mut Canvas, bottom: f32) {
     let step = WIDE / 80.0;
     for col in 0..80 {
         let tall = match col {
@@ -97,9 +103,18 @@ fn banner() -> Canvas {
         for row in 0..10 {
             let ink = if tall == 10 { CORAL } else if tall > 2 { LIT } else { CALM };
             let (r, ink) = if row < tall { (3.4, ink) } else { (1.2, LINE) };
-            c.circle(LEFT + (col as f32 + 0.5) * step, 303.0 - row as f32 * step, r, ink);
+            c.circle(LEFT + (col as f32 + 0.5) * step, bottom - row as f32 * step, r, ink);
         }
     }
+}
+
+/// The top of the release notes.
+fn release() -> Canvas {
+    let mut c = panel(W, 330.0);
+    let end = c.text(Face::Dots, 118.0, LEFT, 100.0, env!("CARGO_PKG_VERSION"), LIT);
+    c.text(Face::Dots, 32.0, end + 20.0, 76.0, "Cal - PerfDiag", LIT);
+    wrap(&mut c, 19.0, end + 20.0, 116.0, RIGHT - end - 20.0, "Finds your game, records how it runs and explains its stutters. Written in pure Rust.", MUTED);
+    timeline(&mut c, 303.0);
     c
 }
 
@@ -277,6 +292,7 @@ fn save(c: &Canvas, name: &str) {
 #[ignore = "writes the pictures for README.md"]
 fn readme() {
     save(&banner(), "banner");
+    save(&release(), "release");
     save(&button("Download", true), "download");
     save(&button("Build", false), "build");
     save(&button("Design", false), "design");

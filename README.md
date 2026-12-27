@@ -1,5 +1,5 @@
 <p align="center">
-<a href="https://github.com/CalLabsAI/cal-perfdiag-releases/releases/latest"><img src="assets/readme/banner.png" width="100%" alt="Cal - PerfDiag 0.0.75. A tiny Windows app, written entirely in Rust. Finds your game, records how it runs and explains its stutters."></a>
+<a href="https://github.com/CalLabsAI/cal-perfdiag-releases/releases/latest"><img src="assets/readme/banner.png" width="100%" alt="Cal - PerfDiag 0.1.0. A tiny Windows app, written entirely in Rust. Finds your game, records how it runs and explains its stutters."></a>
 </p>
 <p align="center">
 <a href="https://github.com/CalLabsAI/cal-perfdiag-releases/releases/latest"><img src="assets/readme/download.png" width="32%" alt="Download"></a>

@@ -1,6 +1,6 @@
 [package]
 name = "cal-perfdiag"
-version = "0.0.75"
+version = "0.1.0"
 edition = "2024"
 description = "Finds out why games stutter"
 

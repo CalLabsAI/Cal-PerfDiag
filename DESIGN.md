@@ -1,6 +1,6 @@
 # Cal - PerfDiag design
 
-Design version 0.7.0, 27 December 2026. Status: approved. App version 0.0.75 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
+Design version 0.7.0, 27 December 2026. Status: approved. App version 0.1.0 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
 
 Mockups: https://claude.ai/artifact/X5NcE3QhcJrURBmfK2aeCB (private)
 
