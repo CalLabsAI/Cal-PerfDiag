@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Recorded games on disk. Each file is a header and then small blocks that are only ever
 //! added, so a crash or power cut loses the last few seconds and nothing else.
 use crate::sensors::{Reading, Usage};

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Fonts installed in Windows, for the overlay. Their outlines are copied into the same form as
 //! the app's own font, so one renderer draws both and the exe does not grow.
 use crate::font;

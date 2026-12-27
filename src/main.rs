@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Cal - PerfDiag. Finds the game, records how it runs and explains its stutters.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 

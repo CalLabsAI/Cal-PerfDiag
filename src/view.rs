@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Draws every screen, and records where each control is.
 use crate::app::*;
 use crate::font::{self, Face};

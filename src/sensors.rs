@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Hardware and process figures, all from Windows itself. No driver is installed, and no
 //! other program is opened: process figures come from the system-wide list.
 use std::{mem, ptr};

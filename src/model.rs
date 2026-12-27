@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! What the app shows: readings, overlay presets, play sessions and live figures.
 //! The sample data at the bottom fills the overlay preview when no game is running.
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! A stand-in game for testing capture. It draws DirectX 11 frames at about 100 FPS and
 //! stutters for 80 ms every 10 seconds. If `hog.exe` (a copy of this program) is beside it,
 //! that uses the CPU for a second at every stutter, so the right answer is known.

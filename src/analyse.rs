@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Finds stutters in a recording and what lines up with them. Nothing here touches Windows,
 //! so every rule is tested with made-up games that have a known answer.
 use crate::model::{CAUSES, Cause, SAMPLES, Session, Stutter};

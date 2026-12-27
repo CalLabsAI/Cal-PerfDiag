@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Lays out and draws the overlay. The preview and the real overlay window share this.
 use crate::font::{self, Face};
 use crate::model::{BACK, Cfg, GRAPH, Live, NUMBERS, READING, READINGS};

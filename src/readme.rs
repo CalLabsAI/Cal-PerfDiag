@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Draws the pictures in README.md with the app's own renderer, fonts and screens.
 //! Run it after a change to the look or the version: `.\build.ps1 test readme -- --ignored`
 use crate::app::{Act, App, HEIGHT, Options, Screen, WIDTH};
@@ -272,6 +274,22 @@ fn usage() -> Canvas {
     c
 }
 
+fn licence() -> Canvas {
+    let mut c = panel(W, 218.0);
+    head(&mut c, "Licence");
+    let cards = [
+        ("Copy it, keep the credit", "Use it, change it and share it. Your copy must keep the credit to CalLabsAI and the MIT licence."),
+        ("Use it at your own risk", "It comes with no warranty. The author is not responsible if something breaks on your system."),
+    ];
+    for (i, (title, text)) in cards.into_iter().enumerate() {
+        let x = LEFT + i as f32 * (WIDE + 32.0) / 2.0;
+        c.circle(x + 5.0, 108.0, 5.0, LIT);
+        say(&mut c, 22.0, x + 24.0, 108.0, title, LIT);
+        wrap(&mut c, 17.0, x + 24.0, 140.0, (WIDE - 32.0) / 2.0 - 24.0, text, MUTED);
+    }
+    c
+}
+
 fn save(c: &Canvas, name: &str) {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/readme");
     std::fs::create_dir_all(&folder).unwrap();
@@ -302,4 +320,5 @@ fn readme() {
     save(&overlay(), "overlay");
     save(&yours(), "yours");
     save(&usage(), "use");
+    save(&licence(), "licence");
 }

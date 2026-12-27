@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! State and behaviour. Nothing here knows about Windows or pixels.
 use crate::model::{Live, *};
 use crate::paint::Rect;

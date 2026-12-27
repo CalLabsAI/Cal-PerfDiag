@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! A small software renderer. Positions are in window units and are scaled to pixels here.
 //! Pixels are premultiplied `0xAARRGGBB`, which is what Windows expects.
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Settings as a small text file. Anything damaged falls back to its default.
 use crate::app::{NAME_MAX, Options, SENSITIVITY, Shortcut};
 use crate::font;

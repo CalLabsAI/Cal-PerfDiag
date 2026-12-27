@@ -15,4 +15,4 @@ You need Rust on Windows. Build files go in `%LOCALAPPDATA%\cal-build`.
 
 - To look at old reports without admin rights, run `Cal-PerfDiag.exe --view`.
 - Settings, sessions and exports are kept in `Cal-PerfDiag-data` beside the exe. Deleting that folder removes all of them.
-- The licences of the two built-in fonts are in `assets`.
+- The code is under the MIT licence, in `LICENSE`. The two built-in fonts are not part of it: they have their own licences, in `assets`.

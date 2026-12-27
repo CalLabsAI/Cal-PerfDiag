@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Text in the two Cal fonts, which `build.rs` prepares, and in one font from this PC.
 use crate::fonts;
 use crate::model::{Family, Font};

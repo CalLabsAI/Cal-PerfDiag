@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Shrinks the fonts, draws the icon, and adds icon, version and manifest to the exe.
 //! The resource file is written by hand, so no resource compiler is needed.
 #[allow(dead_code)]

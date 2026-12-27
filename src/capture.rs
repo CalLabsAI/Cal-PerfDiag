@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! Finds the game, measures it and records it, on its own thread. The window only gets told
 //! when there is something new, and capture never waits for it.
 use crate::analyse::{Spotter, size};

@@ -1,3 +1,5 @@
+# Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+# SPDX-License-Identifier: MIT
 # Builds or tests the app. Examples: .\build.ps1    .\build.ps1 test
 # Adds the tools that ship with Rust to the path, and builds in a short folder
 # because the linker fails when paths are very long.

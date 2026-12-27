@@ -1,3 +1,5 @@
+// Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
+// SPDX-License-Identifier: MIT
 //! The only part that talks to Windows: the main window, the overlay window and shortcuts.
 //!
 //! The overlay is an ordinary layered window that lets clicks through. Nothing here opens,
