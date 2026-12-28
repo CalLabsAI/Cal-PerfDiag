@@ -4,7 +4,6 @@
 <p align="center">
 <a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest"><img src="assets/readme/download.png" width="32%" alt="Download"></a>
 <a href="BUILD.md"><img src="assets/readme/build.png" width="32%" alt="Build"></a>
-<a href="DESIGN.md"><img src="assets/readme/design.png" width="32%" alt="Design"></a>
 </p>
 <p align="center"><a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/tag/v0.1.8"><img src="assets/readme/news.png" width="100%" alt="New in 0.1.8. A graph you can read: live frame times are a line now, with ten points a second and a scale in milliseconds. See it attach: the Live tab names the game it is attaching to and shows how far it is. Reports, folded by game: open a game to see its five newest reports, then the older ones. Record your way: choose in Settings if games are recorded by default, and the button is filled, so you can't miss it."></a></p>
 

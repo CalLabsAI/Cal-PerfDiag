@@ -368,7 +368,6 @@ fn readme() {
     save(&news(), "news");
     save(&button("Download", true), "download");
     save(&button("Build", false), "build");
-    save(&button("Design", false), "design");
     save(&rust(), "rust");
     save(&does(), "does");
     save(&screens(), "screens");
