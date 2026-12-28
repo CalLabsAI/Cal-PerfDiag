@@ -168,19 +168,19 @@ impl View<'_> {
     }
 
     /// The button that starts or stops a recording. It is filled, so that it stands out from the rest.
-    fn record(&mut self, right: f32) {
+    fn record(&mut self) {
         let (ink, on) = (self.ink, self.app.live.recording);
-        let r = Rect::new(LEFT, self.end - 44.0, right - LEFT, 44.0);
+        let s = if on { "Stop recording" } else { "Start recording" };
+        let r = Rect::new(LEFT, self.end - BUTTON, font::width(Face::Text, S, s) + 48.0, BUTTON);
         let hot = self.hit(Act::Record, r);
         self.c.round(r, 4.0, if on { ink.hot } else { ink.lit }, if hot { 220 } else { 255 });
-        let s = if on { "Stop recording" } else { "Start recording" };
-        let x = r.x + (r.w - 22.0 - font::width(Face::Text, 15.0, s)) / 2.0;
+        let x = r.x + 15.0;
         if on {
-            self.c.round(Rect::new(x, r.mid() - 5.5, 11.0, 11.0), 1.5, ink.back, 255);
+            self.c.round(Rect::new(x, r.mid() - 4.5, 9.0, 9.0), 1.5, ink.back, 255);
         } else {
-            self.c.circle(x + 5.5, r.mid(), 6.0, ink.back);
+            self.c.circle(x + 4.5, r.mid(), 4.5, ink.back);
         }
-        self.c.text(Face::Text, 15.0, x + 22.0, r.mid(), s, ink.back);
+        self.say(x + 18.0, r.mid(), s, ink.back);
     }
 
     /// A dotted arrow that points right, or down when what it belongs to is open.
@@ -342,8 +342,8 @@ impl View<'_> {
         }
         let last = "Not a game";
         let x = RIGHT - font::width(Face::Text, S, last);
-        self.record(x - 20.0);
-        self.word(Act::NotGame, x, self.end - 22.0, last, ink.muted);
+        self.record();
+        self.word(Act::NotGame, x, self.end - BUTTON / 2.0, last, ink.muted);
     }
 
     /// The live frame times as a line, with a scale in milliseconds beside it. New ones come in on the right.
@@ -813,7 +813,7 @@ impl View<'_> {
     fn settings(&mut self, y: f32) {
         let ink = self.ink;
         let o = &self.app.opts;
-        self.toggle(Act::Auto, Rect::new(LEFT, y, WIDE, 44.0), "Record games automatically", o.auto);
+        self.toggle(Act::Auto, Rect::new(LEFT, y, WIDE, 44.0), "Record games by default", o.auto);
         let y = y + 44.0;
         self.rule(y);
         self.toggle(Act::Tray, Rect::new(LEFT, y, WIDE, 44.0), "Keep running when closed", o.tray);
@@ -1399,6 +1399,17 @@ mod tests {
         assert!(!app.opts.tray && app.saved_text().contains("\ntray=0\n"));
         click(&mut app, Act::Tray);
         assert!(app.opts.tray && app.saved_text().contains("\ntray=1\n"));
+    }
+
+    #[test]
+    fn recording_by_default_can_be_switched_off_and_on() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Settings));
+        assert!(app.opts.auto);
+        click(&mut app, Act::Auto);
+        assert!(!app.opts.auto && app.wants.orders && app.saved_text().contains("\nauto=0\n"));
+        click(&mut app, Act::Auto);
+        assert!(app.opts.auto && app.saved_text().contains("\nauto=1\n"));
     }
 
     #[test]

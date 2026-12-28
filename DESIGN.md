@@ -105,10 +105,10 @@ These are matches in time, not proof. The report uses wording such as "lines up 
 
 The app is one small window, 440 by 660 pixels at normal scaling. It can be made taller, and it remembers its position. There are four tabs. Less common options open inside the same window, with a Back button.
 
-- **Live:** the game being attached to, then the current game, FPS, the last 30 seconds, main readings, and a large start or stop button. The last 30 seconds are a line of frame times with a scale in milliseconds, which shows the slowest frame in each tenth of a second.
+- **Live:** the game being attached to, then the current game, FPS, the last 30 seconds, main readings, and a filled start or stop button. The last 30 seconds are a line of frame times with a scale in milliseconds, which shows the slowest frame in each tenth of a second.
 - **Report:** opens on the latest game. "All reports" at the top opens the list of past sessions. It is gathered by game, with one game open at a time and its five newest reports shown until you ask for the older ones.
 - **Overlay:** on or off, a preview you can drag the overlay around in, the preset list, position, size and visibility. "Edit preset" and "New preset" open the editor.
-- **Settings:** automatic recording, keep running when closed, stutter sensitivity, storage, theme, shortcuts, ignored apps and settings per game.
+- **Settings:** record games by default, keep running when closed, stutter sensitivity, storage, theme, shortcuts, ignored apps and settings per game.
 
 ### Report layout
 
