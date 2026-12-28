@@ -42,7 +42,7 @@ pub struct Orders {
 
 pub struct News {
     pub live: Live,
-    /// The game's window, to place the overlay on the same screen.
+    /// The game's window, to place the overlay inside it.
     pub window: isize,
     /// A recording was just completed.
     pub finished: bool,

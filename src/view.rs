@@ -687,6 +687,9 @@ impl View<'_> {
         let ink = self.ink;
         let o = &self.app.opts;
         self.toggle(Act::Auto, Rect::new(LEFT, y, WIDE, 44.0), "Record games automatically", o.auto);
+        let y = y + 44.0;
+        self.rule(y);
+        self.toggle(Act::Tray, Rect::new(LEFT, y, WIDE, 44.0), "Keep running when closed", o.tray);
         let mut y = y + 44.0;
         let menus = [
             ("Stutter sensitivity", Menu::Sensitivity, SENSITIVITY[o.sensitivity as usize]),
@@ -1179,6 +1182,17 @@ mod tests {
                 seen.push(focus);
             }
         }
+    }
+
+    #[test]
+    fn staying_open_when_closed_can_be_switched_off_and_on() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Settings));
+        assert!(app.opts.tray);
+        click(&mut app, Act::Tray);
+        assert!(!app.opts.tray && app.saved_text().contains("\ntray=0\n"));
+        click(&mut app, Act::Tray);
+        assert!(app.opts.tray && app.saved_text().contains("\ntray=1\n"));
     }
 
     #[test]

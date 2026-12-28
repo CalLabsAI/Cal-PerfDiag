@@ -6,7 +6,7 @@ use crate::app::{Act, App, HEIGHT, Options, Screen, WIDTH};
 use crate::font::{Face, width};
 use crate::model::{BUILT_IN, CORAL, Cfg, Family, Font, LIGHTS, THEMES, built_in, sample};
 use crate::overlay::Plan;
-use crate::paint::{Canvas, Rect};
+use crate::paint::{Canvas, LOGO, Rect};
 use crate::view;
 
 const W: f32 = 880.0;
@@ -68,6 +68,11 @@ fn wrap(c: &mut Canvas, size: f32, x: f32, mut mid: f32, max: f32, s: &str, ink:
 
 /// The overlay over a landscape, as in the app's preview.
 fn scene(c: &mut Canvas, r: Rect, cfg: &Cfg, most: f32) {
+    play(c, r, cfg, most);
+    c.corners(r, 6.0, PANEL);
+}
+
+fn play(c: &mut Canvas, r: Rect, cfg: &Cfg, most: f32) {
     view::scene(c, r);
     let live = sample::live();
     let plan = Plan::new(cfg, &live).unwrap();
@@ -77,7 +82,6 @@ fn scene(c: &mut Canvas, r: Rect, cfg: &Cfg, most: f32) {
     let y = area.y + (area.h - plan.h * em) * cfg.y as f32 / 100.0;
     let block = plan.draw(cfg, &live, em, SCALE);
     c.blit(&block, (x * SCALE).round() as i32, (y * SCALE).round() as i32, cfg.seen as u32 * 255 / 100);
-    c.corners(r, 6.0, PANEL);
 }
 
 fn banner() -> Canvas {
@@ -120,6 +124,77 @@ fn release() -> Canvas {
     c
 }
 
+/// A cross, as on a window's close button.
+fn cross(c: &mut Canvas, x: f32, y: f32, size: f32, ink: u32) {
+    c.line(&[(x - size, y - size), (x + size, y + size)], 1.3, ink);
+    c.line(&[(x + size, y - size), (x - size, y + size)], 1.3, ink);
+}
+
+fn logo(c: &mut Canvas, x: f32, y: f32, step: f32, ink: u32) {
+    for (row, bits) in LOGO.iter().enumerate() {
+        for col in (0..13).filter(|col| bits >> col & 1 == 1) {
+            c.circle(x + (col as f32 - 6.0) * step, y + (row as f32 - 3.5) * step, step * 0.55, ink);
+        }
+    }
+}
+
+/// What changed in this version.
+fn news() -> Canvas {
+    const DESK: u32 = 0x23282b;
+    const BAR: u32 = 0x1b1d1f;
+    let mut c = panel(W, 404.0);
+    head(&mut c, concat!("New in ", env!("CARGO_PKG_VERSION")));
+    let w = (WIDE - GAP) / 2.0;
+    let left = Rect::new(LEFT, 94.0, w, 190.0);
+    let right = Rect::new(LEFT + w + GAP, 94.0, w, 190.0);
+    c.fill(left, DESK);
+    c.fill(right, DESK);
+
+    // A game in a window, with the overlay inside it.
+    let game = Rect::new(left.x + 50.0, left.y + 16.0, w - 100.0, 158.0);
+    c.fill(game, BAR);
+    say(&mut c, 12.0, game.x + 10.0, game.y + 11.0, "Your game", MUTED);
+    cross(&mut c, game.right() - 13.0, game.y + 11.0, 3.5, MUTED);
+    let cfg = Cfg { x: 0, y: 0, ..built_in(1) };
+    play(&mut c, Rect::new(game.x, game.y + 22.0, game.w, game.h - 22.0), &cfg, 12.0);
+    c.frame(game, 0.0, 1.0, EDGE);
+
+    // The app's window has closed to the icon by the clock.
+    let bar = Rect::new(right.x, right.bottom() - 34.0, w, 34.0);
+    let (icon, close) = ((right.x + 282.0, bar.mid()), (right.x + 206.0, right.y + 30.0));
+    let window = Rect::new(right.x + 20.0, right.y + 18.0, 200.0, 118.0);
+    c.frame(window, 6.0, 1.0, CALM);
+    c.rule(window.x, window.y + 24.0, window.w, 1.0, EDGE);
+    logo(&mut c, window.x + 18.0, close.1, 1.3, MUTED);
+    say(&mut c, 12.0, window.x + 34.0, close.1, "Cal - PerfDiag", MUTED);
+    c.fill(bar, BAR);
+    for i in 1..11 {
+        let t = i as f32 / 12.0;
+        let across = |a: f32, b: f32| a + (b - a) * t;
+        c.circle(across(close.0, icon.0), across(close.1, icon.1), 1.6, CALM);
+    }
+    cross(&mut c, close.0, close.1, 5.0, LIT);
+    c.round(Rect::new(icon.0 - 14.0, icon.1 - 13.0, 28.0, 26.0), 4.0, 0x34383b, 255);
+    logo(&mut c, icon.0, icon.1, 1.5, LIT);
+    say(&mut c, 13.0, right.right() - 52.0, icon.1, "20:45", MUTED);
+    let menu = Rect::new(icon.0 + 14.0, bar.y - 74.0, 84.0, 64.0);
+    c.round(menu, 5.0, 0x2f3336, 255);
+    c.frame(menu, 5.0, 1.0, EDGE);
+    say(&mut c, 14.0, menu.x + 14.0, menu.y + 18.0, "Open", LIT);
+    say(&mut c, 14.0, menu.x + 14.0, menu.y + 46.0, "Quit", LIT);
+
+    let cards = [
+        (left, "Made for windowed games", "The overlay now sits inside the game's window, and follows when you move it."),
+        (right, "Close it, and it keeps going", "It waits by the clock, ready for your next game. One switch in Settings turns this off."),
+    ];
+    for (r, title, text) in cards {
+        c.corners(r, 6.0, PANEL);
+        say(&mut c, 21.0, r.x, r.bottom() + 28.0, title, LIT);
+        wrap(&mut c, 16.0, r.x, r.bottom() + 58.0, w - 10.0, text, MUTED);
+    }
+    c
+}
+
 fn button(name: &str, main: bool) -> Canvas {
     let (w, h) = (280.0, 68.0);
     let mut c = if main { Canvas::new((w * SCALE) as i32, (h * SCALE) as i32, SCALE, None) } else { panel(w, h) };
@@ -139,7 +214,7 @@ fn rust() -> Canvas {
     let facts = [
         ("100%", "of the app is Rust, even the renderer"),
         ("1", "library in the exe, windows-sys"),
-        ("735 KB", "for one portable exe"),
+        ("738 KB","for one portable exe"),
         ("<7 MB", "of RAM while it records"),
         ("0.2%", "of the CPU while it records"),
     ];
@@ -158,7 +233,7 @@ fn does() -> Canvas {
         ("Finds the game", "In about two seconds, in a window, borderless or fullscreen."),
         ("Measures it", "FPS, 1% and 0.1% lows, CPU, RAM, disk, and GPU use, heat, clock, power and memory."),
         ("Explains each stutter", "A background app, full memory, slow storage, heat, or a CPU or GPU limit. It says so when the cause is unclear."),
-        ("Stays out of the way", "No installer, driver or account. Nothing is injected into the game."),
+        ("Stays out of the way", "No installer, driver or account. Nothing is injected into the game. Close it, and it waits by the clock."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let (x, y) = (LEFT + (i % 2) as f32 * (WIDE + 32.0) / 2.0, 108.0 + (i / 2) as f32 * 112.0);
@@ -248,7 +323,7 @@ fn usage() -> Canvas {
     head(&mut c, "Use it");
     let steps = [
         ("Open it", "Run Cal-PerfDiag.exe and allow admin rights, which reading frame times needs."),
-        ("Play", "Leave it open. Set the game to borderless to see the overlay."),
+        ("Play", "Leave it running. The overlay shows over windowed and borderless games."),
         ("Read the report", "Close the game to see where it stuttered, and why."),
     ];
     let w = WIDE / 3.0;
@@ -311,6 +386,7 @@ fn save(c: &Canvas, name: &str) {
 fn readme() {
     save(&banner(), "banner");
     save(&release(), "release");
+    save(&news(), "news");
     save(&button("Download", true), "download");
     save(&button("Build", false), "build");
     save(&button("Design", false), "design");

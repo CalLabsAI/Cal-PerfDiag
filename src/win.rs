@@ -20,7 +20,7 @@ use windows_sys::{
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
-            Shell::{IsUserAnAdmin, ShellExecuteW},
+            Shell::*,
             WindowsAndMessaging::*,
         },
     },
@@ -32,6 +32,12 @@ const OVER: PCWSTR = w!("CalPerfDiagOverlay");
 /// Space between the overlay and the screen edge.
 const MARGIN: f32 = 8.0;
 const MIN_HEIGHT: f32 = 300.0;
+/// The mouse did something on the tray icon.
+const TRAY: u32 = NEWS + 1;
+/// Brings the window back. A second copy of the app sends it to the first.
+const SHOW: u32 = NEWS + 2;
+/// Really closes the app, whatever the setting says.
+const QUIT: u32 = NEWS + 3;
 
 struct Shell {
     app: App,
@@ -47,6 +53,8 @@ struct Shell {
     game: HWND,
     /// Whether the overlay's own shortcuts are claimed.
     claimed: bool,
+    /// What Windows sends when the taskbar starts again and has forgotten the tray icon.
+    taskbar: u32,
 }
 
 thread_local!(static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) });
@@ -87,8 +95,12 @@ pub fn run() {
             old = FindWindowW(MAIN, ptr::null());
         }
         if !old.is_null() {
-            ShowWindow(old, SW_RESTORE);
-            SetForegroundWindow(old);
+            // The first copy may be hidden, and may have more rights than this one, so it is asked
+            // to show itself.
+            let mut id = 0;
+            GetWindowThreadProcessId(old, &mut id);
+            AllowSetForegroundWindow(id);
+            PostMessageW(old, SHOW, 0, 0);
             return;
         }
         if IsUserAnAdmin() == 0 && !has("--view") && !has("--again") && elevate() {
@@ -126,7 +138,9 @@ pub fn run() {
             sessions: vec![],
             game: ptr::null_mut(),
             claimed: false,
+            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
+        let taskbar = shell.taskbar;
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
         let style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -139,6 +153,10 @@ pub fn run() {
             return;
         }
         with(|s| s.main = hwnd);
+        // With admin rights, Windows would hold back these messages from ordinary programs.
+        for msg in [TRAY, SHOW, taskbar] {
+            ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut());
+        }
         // The scaling is only known once the window is on its screen.
         let k = scale(hwnd);
         let known = at.map(|(x, y)| POINT { x: x + 40, y: y + 20 });
@@ -182,6 +200,37 @@ fn screen(hwnd: HWND) -> MONITORINFO {
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
         info
     }
+}
+
+/// The part of the game that is on this screen, or the whole screen if none of it is.
+fn room(game: RECT, screen: RECT) -> RECT {
+    let r = RECT {
+        left: game.left.max(screen.left),
+        top: game.top.max(screen.top),
+        right: game.right.min(screen.right),
+        bottom: game.bottom.min(screen.bottom),
+    };
+    if r.left < r.right && r.top < r.bottom { r } else { screen }
+}
+
+/// Where the overlay can go: over the picture of the game, without its title bar and borders.
+fn stage(game: HWND, main: HWND) -> RECT {
+    if game.is_null() {
+        return screen(main).rcMonitor;
+    }
+    unsafe {
+        let mut r: RECT = mem::zeroed();
+        let mut at = POINT { x: 0, y: 0 };
+        GetClientRect(game, &mut r);
+        ClientToScreen(game, &mut at);
+        let r = RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom };
+        room(r, screen(game).rcMonitor)
+    }
+}
+
+/// Where the overlay starts on one axis. `percent` goes from one end of the room to the other.
+fn place(low: i32, high: i32, size: i32, margin: i32, percent: i32) -> i32 {
+    low + margin + (high - low - 2 * margin - size).max(0) * percent / 100
 }
 
 fn system_light() -> bool {
@@ -319,8 +368,82 @@ fn settle() {
         if wants.minimise {
             ShowWindow(main, SW_MINIMIZE);
         }
-        if wants.close || wants.elevate && elevate() {
+        if wants.close {
             PostMessageW(main, WM_CLOSE, 0, 0);
+        }
+        // The new copy waits for this one to end, so hiding is not enough.
+        if wants.elevate && elevate() {
+            PostMessageW(main, QUIT, 0, 0);
+        }
+    }
+}
+
+/// Adds or removes the tray icon. Returns whether Windows did it.
+fn tray(hwnd: HWND, add: bool) -> bool {
+    unsafe {
+        let mut icon: NOTIFYICONDATAW = mem::zeroed();
+        icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        icon.hWnd = hwnd;
+        icon.uID = 1;
+        if !add {
+            return Shell_NotifyIconW(NIM_DELETE, &icon) != 0;
+        }
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        icon.uCallbackMessage = TRAY;
+        let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        // Shared, so Windows frees it.
+        icon.hIcon = LoadImageW(GetModuleHandleW(ptr::null()), 1 as PCWSTR, IMAGE_ICON, w, h, LR_SHARED);
+        for (to, from) in icon.szTip.iter_mut().zip("Cal - PerfDiag".encode_utf16()) {
+            *to = from;
+        }
+        Shell_NotifyIconW(NIM_ADD, &icon) != 0
+    }
+}
+
+/// Hides the window behind a tray icon. Capture, the overlay and the shortcuts carry on.
+fn hide(hwnd: HWND) {
+    unsafe {
+        if !tray(hwnd, true) {
+            // Without an icon there would be no sign of the app, so leave it on the taskbar.
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        }
+        ShowWindow(hwnd, SW_HIDE);
+        with(|s| {
+            s.tracking = false;
+            s.app.pointer_left();
+        });
+        // Nothing is drawn while hidden, so give the memory back.
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+fn unhide(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+        SetForegroundWindow(hwnd);
+    }
+    tray(hwnd, false);
+}
+
+fn tray_menu(hwnd: HWND) {
+    const OPEN: usize = 1;
+    const CLOSE: usize = 2;
+    unsafe {
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, OPEN, w!("Open"));
+        AppendMenuW(menu, MF_STRING, CLOSE, w!("Quit"));
+        SetMenuDefaultItem(menu, OPEN as u32, 0);
+        let mut p: POINT = mem::zeroed();
+        GetCursorPos(&mut p);
+        // Without this, the menu would stay open after a click elsewhere.
+        SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, ptr::null());
+        DestroyMenu(menu);
+        match picked as usize {
+            OPEN => unhide(hwnd),
+            CLOSE => _ = PostMessageW(hwnd, QUIT, 0, 0),
+            _ => {}
         }
     }
 }
@@ -367,7 +490,7 @@ fn paint(hwnd: HWND) {
 /// Creates, redraws, moves or removes the overlay window to match the settings.
 fn update_overlay() {
     let Some((main, over, game)) = with(|s| (s.main, s.over, s.game)) else { return };
-    // The overlay goes on the same screen as the game.
+    // The overlay is as large as the game's screen asks for.
     let home = if game.is_null() { main } else { game };
     let k = scale(home);
     let drawn = with(|s| {
@@ -408,10 +531,9 @@ fn update_overlay() {
             SetWindowLongPtrW(over, GWL_EXSTYLE, look as isize);
             over
         };
-        let r = screen(home).rcMonitor;
+        let r = stage(game, main);
         let m = (MARGIN * k) as i32;
-        let place = |low: i32, high: i32, size: i32, at: i32| low + m + (high - low - 2 * m - size).max(0) * at / 100;
-        let to = POINT { x: place(r.left, r.right, c.w, x), y: place(r.top, r.bottom, c.h, y) };
+        let to = POINT { x: place(r.left, r.right, c.w, m, x), y: place(r.top, r.bottom, c.h, m, y) };
 
         let dc = CreateCompatibleDC(ptr::null_mut());
         let mut bits = ptr::null_mut();
@@ -654,7 +776,35 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 update_overlay();
                 return 0;
             }
+            // Asked to close while already hidden, for example by Task Manager, it really closes.
+            WM_CLOSE if IsWindowVisible(hwnd) != 0 && with(|s| s.app.opts.tray) == Some(true) => {
+                hide(hwnd);
+                return 0;
+            }
+            SHOW => {
+                unhide(hwnd);
+                return 0;
+            }
+            QUIT => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            TRAY => {
+                match lp as u32 {
+                    WM_LBUTTONUP => unhide(hwnd),
+                    WM_RBUTTONUP => tray_menu(hwnd),
+                    _ => {}
+                }
+                return 0;
+            }
+            _ if with(|s| s.taskbar) == Some(msg) => {
+                if IsWindowVisible(hwnd) == 0 {
+                    tray(hwnd, true);
+                }
+                return 0;
+            }
             WM_DESTROY => {
+                tray(hwnd, false);
                 save();
                 // Closing capture waits for the recording to be saved.
                 drop(with(|s| s.capture.take()));
@@ -682,12 +832,12 @@ unsafe extern "system" fn over_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             WM_MOUSEMOVE => {
-                let Some(Some((grab, home))) = with(|s| s.grab.map(|g| (g, if s.game.is_null() { s.main } else { s.game }))) else { return 0 };
+                let Some(Some((grab, game, main))) = with(|s| s.grab.map(|g| (g, s.game, s.main))) else { return 0 };
                 let (mut cursor, mut own): (POINT, RECT) = mem::zeroed();
                 GetCursorPos(&mut cursor);
                 GetWindowRect(hwnd, &mut own);
-                let r = screen(home).rcMonitor;
-                let m = (MARGIN * scale(home)) as i32;
+                let r = stage(game, main);
+                let m = (MARGIN * scale(if game.is_null() { main } else { game })) as i32;
                 let part = |v: i32, low: i32, high: i32, size: i32| {
                     (v - low - m) as f32 / (high - low - 2 * m - size).max(1) as f32
                 };
@@ -711,5 +861,36 @@ unsafe extern "system" fn over_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    fn sides(r: RECT) -> [i32; 4] {
+        [r.left, r.top, r.right, r.bottom]
+    }
+
+    #[test]
+    fn the_overlay_stays_in_the_part_of_the_game_that_is_on_screen() {
+        let screen = rect(0, 0, 1920, 1080);
+        let room = |game| sides(room(game, screen));
+        assert_eq!(room(rect(88, 111, 1352, 831)), [88, 111, 1352, 831], "a windowed game");
+        assert_eq!(room(screen), [0, 0, 1920, 1080], "a borderless game");
+        assert_eq!(room(rect(-300, 700, 980, 1420)), [0, 700, 980, 1080], "partly off screen");
+        assert_eq!(room(rect(0, 0, 0, 0)), [0, 0, 1920, 1080], "a window that has just gone");
+        assert_eq!(room(rect(2000, 0, 3000, 900)), [0, 0, 1920, 1080], "not on this screen");
+    }
+
+    #[test]
+    fn the_overlay_is_placed_across_the_room_it_has() {
+        let at = |percent| place(100, 1100, 200, 8, percent);
+        assert_eq!([0, 50, 100].map(at), [108, 500, 892]);
+        assert_eq!(place(100, 250, 200, 8, 100), 108, "too wide, so it starts at the left");
     }
 }

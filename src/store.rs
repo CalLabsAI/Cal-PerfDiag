@@ -13,8 +13,8 @@ pub fn to_text(o: &Options) -> String {
     let n = u8::from;
     let _ = write!(
         s,
-        "\nshow={}\nauto={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
-        n(o.show), n(o.auto), o.sensitivity, o.keep, o.theme, o.current, o.height
+        "\nshow={}\nauto={}\ntray={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
+        n(o.show), n(o.auto), n(o.tray), o.sensitivity, o.keep, o.theme, o.current, o.height
     );
     for k in &o.keys {
         let _ = write!(s, "{} {} ", k.mods, k.key);
@@ -100,6 +100,7 @@ pub fn from_text(text: &str) -> Options {
         match key {
             "show" => o.show = choice(2, o.show as u8) == 1,
             "auto" => o.auto = choice(2, o.auto as u8) == 1,
+            "tray" => o.tray = choice(2, o.tray as u8) == 1,
             "sensitivity" => o.sensitivity = choice(SENSITIVITY.len(), o.sensitivity),
             "keep" => o.keep = choice(3, o.keep),
             "theme" => o.theme = choice(3, o.theme),
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut o = Options { show: false, theme: 2, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
+        let mut o = Options { show: false, tray: false, theme: 2, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
         o.keys[1] = Shortcut { mods: 3, key: 0x71 };
         (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
         o.presets[0].cfg.reorder(18, 0);
@@ -191,6 +192,9 @@ mod tests {
     fn settings_from_older_versions_look_the_same() {
         let new = to_text(&Options::default());
         let old: String = new.lines().filter(|l| !l.starts_with("style=")).map(|l| format!("{l}\n")).collect();
+        assert!(old.len() < new.len());
+        assert_eq!(from_text(&old), Options::default());
+        let old = new.replace("\ntray=1", "");
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
     }

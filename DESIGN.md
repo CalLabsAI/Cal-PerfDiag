@@ -1,6 +1,6 @@
 # Cal - PerfDiag design
 
-Design version 0.7.0, 27 December 2026. Status: approved. App version 0.1.0 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
+Design version 0.7.1, 28 December 2026. Status: approved. App version 0.1.1 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
 
 ## What it is
 
@@ -108,7 +108,7 @@ The app is one small window, 440 by 660 pixels at normal scaling. It can be made
 - **Live:** current game, FPS, the last 30 seconds, main readings, and a start or stop button.
 - **Report:** opens on the latest game. A list at the top switches to past sessions.
 - **Overlay:** on or off, a preview you can drag the overlay around in, the preset list, position, size and visibility. "Edit preset" and "New preset" open the editor.
-- **Settings:** automatic recording, stutter sensitivity, storage, theme, shortcuts, ignored apps and settings per game.
+- **Settings:** automatic recording, keep running when closed, stutter sensitivity, storage, theme, shortcuts, ignored apps and settings per game.
 
 ### Report layout
 
@@ -144,6 +144,10 @@ The preview stays at the top and changes as you edit. Cancel puts everything bac
 - **Colours:** choose a theme (Default, which is grey and white, or Adaptive, with a colour for each group), or set frames, GPU, CPU, memory, numbers, warnings and background one by one. Each has seven quick colours and a mixer for any other colour, with sliders for hue, strength and brightness.
 - **Text:** any font installed in Windows or one of the two built in, size, bold, outline, and labels on or off.
 - **Layout:** 1 to 6 columns, spacing, padding, corners, background and visibility.
+
+### Where it goes
+
+The position is measured inside the game's picture. For a windowed game that is the window without its title bar and borders, and the overlay follows the window within a quarter of a second when it moves. If part of the window is off the screen, the overlay stays in the part you can see. For borderless and fullscreen games it is the whole screen.
 
 ### Moving it while in a game
 
@@ -185,7 +189,8 @@ Chosen logo: **Stutter spike**, a smooth line of dots with one tall spike. The s
 - One exe. Settings and sessions go in a `Cal-PerfDiag-data` folder beside it. If that folder cannot be written, the app asks for another place.
 - Windows shows an admin prompt at each start, because reading frame events needs it. If you decline, the app still opens old reports.
 - No background service, and nothing runs at startup unless you turn it on.
-- The app window stops drawing when it is minimised.
+- Closing the window hides the app behind an icon by the clock, where it keeps recording. Click the icon or start the app again to bring the window back. Right-click the icon and choose Quit to end it. With "Keep running when closed" off in Settings, closing the window ends the app.
+- The app window stops drawing when it is minimised or hidden.
 
 Measured on 27 December 2026, at 100% scaling. The recording figures come from live runs with a DirectX 11 stand-in game at 100 FPS:
 

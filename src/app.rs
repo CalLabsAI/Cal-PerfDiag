@@ -103,6 +103,7 @@ pub enum Act {
     Why(Cause),
     Show,
     Auto,
+    Tray,
     Preset(u16),
     Edit,
     New,
@@ -184,6 +185,8 @@ pub const SHORTCUTS: [&str; 3] = ["Show or hide overlay", "Next preset", "Move o
 pub struct Options {
     pub show: bool,
     pub auto: bool,
+    /// Closing the window leaves the app running behind a tray icon.
+    pub tray: bool,
     pub sensitivity: u8,
     pub keep: u8,
     pub theme: u8,
@@ -204,6 +207,7 @@ impl Default for Options {
         Self {
             show: true,
             auto: true,
+            tray: true,
             sensitivity: 1,
             keep: 1,
             theme: 0,
@@ -597,6 +601,7 @@ impl App {
                 self.opts.auto = !self.opts.auto;
                 self.wants.orders = true;
             }
+            Act::Tray => self.opts.tray = !self.opts.tray,
             Act::Preset(i) => {
                 self.opts.current = i as usize;
                 self.wants.overlay = true;
