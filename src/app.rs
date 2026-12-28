@@ -10,6 +10,8 @@ pub enum Screen {
     Live,
     Report,
     Details,
+    /// The list of past reports.
+    Sessions,
     Overlay,
     Readings,
     Text,
@@ -27,7 +29,7 @@ impl Screen {
     /// The tab this screen belongs to.
     pub fn tab(self) -> Screen {
         match self {
-            Details => Report,
+            Details | Sessions => Report,
             Ignored => Settings,
             s if s.editing() => Overlay,
             s => s,
@@ -37,7 +39,6 @@ impl Screen {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Menu {
-    Session,
     Place,
     Sensitivity,
     Keep,
@@ -95,6 +96,12 @@ pub enum Act {
     Open(Menu),
     Pick(Menu, u8),
     Mark(u16),
+    /// Shows or hides the reports of one game, by its place in `App::groups`.
+    Group(u16),
+    /// Shows the older reports of the open game too.
+    More,
+    /// Opens a report, by its place in the list.
+    Session(u16),
     Export,
     /// Starts again with admin rights.
     Allow,
@@ -227,6 +234,8 @@ pub const HEIGHT: f32 = 660.0;
 pub const LIST_ROW: f32 = 30.0;
 pub const PRESET_ROW: f32 = 34.0;
 pub const NAME_MAX: usize = 20;
+/// Reports shown for a game until the rest are asked for.
+const FEW: usize = 5;
 
 /// Things only the window can do.
 #[derive(Default, Debug, PartialEq)]
@@ -265,9 +274,13 @@ pub enum Key {
 pub struct App {
     pub screen: Screen,
     pub opts: Options,
-    /// Titles of the recorded sessions, newest first.
-    pub entries: Vec<String>,
+    /// The recorded sessions, newest first.
+    pub entries: Vec<Entry>,
     pub session: usize,
+    /// The game whose reports are shown in the list, by its place in `groups`.
+    pub open: Option<usize>,
+    /// Whether all of that game's reports are shown, and not only the newest.
+    pub all: bool,
     /// The chosen session. Only this one is kept in memory.
     pub report: Option<Session>,
     /// Names of the fonts on this PC, while the preset editor is open.
@@ -309,6 +322,8 @@ impl App {
             entries: vec![],
             opts,
             session: 0,
+            open: None,
+            all: false,
             report: None,
             fonts: vec![],
             live: Default::default(),
@@ -341,7 +356,8 @@ impl App {
     pub fn sample(opts: Options) -> Self {
         let mut app = Self::new(opts);
         let mut sessions = sample::sessions();
-        app.entries = sessions.iter().map(|s| s.title.clone()).collect();
+        let entry = |s: &Session| s.title.split_once(", ").map(|(game, when)| Entry { game: game.into(), when: when.into() });
+        app.set_entries(sessions.iter().filter_map(entry).collect());
         app.set_report(Some(sessions.remove(0)));
         app.live = sample::live();
         app.screen = Report;
@@ -354,6 +370,30 @@ impl App {
         self.why = None;
         self.exported = None;
         self.wants.draw = true;
+    }
+
+    /// Takes in a new list of reports, and chooses the newest.
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        (self.session, self.open, self.all) = (0, None, false);
+    }
+
+    /// Each game with the places of its reports. The game played last comes first.
+    pub fn groups(&self) -> Vec<(&str, Vec<usize>)> {
+        let mut all: Vec<(&str, Vec<usize>)> = vec![];
+        for (i, e) in self.entries.iter().enumerate() {
+            match all.iter_mut().find(|g| g.0 == e.game) {
+                Some(g) => g.1.push(i),
+                None => all.push((&e.game, vec![i])),
+            }
+        }
+        all
+    }
+
+    /// How many of a game's reports to list while it is open.
+    pub fn listed(&self, count: usize) -> usize {
+        // A line that says "Show 1 more" would take as much room as the report itself.
+        if self.all || count <= FEW + 1 { count } else { FEW }
     }
 
     /// Figures for the overlay preview.
@@ -471,6 +511,18 @@ impl App {
             // Keep the chosen preset in view when the list is long.
             self.list_scroll = ((self.opts.current as f32 - 4.0) * PRESET_ROW).max(0.0);
         }
+        if to == Sessions {
+            // Opens at the chosen report. A game with only one has nothing to open.
+            let groups = self.groups();
+            let place = |g: &(&str, Vec<usize>)| g.1.iter().position(|&i| i == self.session);
+            if let Some((g, at)) = groups.iter().enumerate().find_map(|(i, g)| Some((i, place(g)?))) {
+                let count = groups[g].1.len();
+                let row = g + if count > 1 { at + 1 } else { 0 };
+                (self.open, self.all) = ((count > 1).then_some(g), false);
+                self.all = at >= self.listed(count);
+                self.list_scroll = ((row as f32 - 6.0) * PRESET_ROW).max(0.0);
+            }
+        }
         if !to.editing() {
             self.fonts = vec![];
         } else if to == Text {
@@ -555,10 +607,6 @@ impl App {
             }
             Act::Pick(menu, i) => {
                 match menu {
-                    Menu::Session => {
-                        self.session = i as usize;
-                        self.wants.load = Some(self.session);
-                    }
                     Menu::Place => {
                         let c = self.cfg_mut();
                         (c.x, c.y) = (i % 3 * 50, i / 3 * 50);
@@ -579,6 +627,27 @@ impl App {
             Act::Mark(i) => {
                 self.picked = i as usize;
                 self.why = None;
+            }
+            Act::Group(i) => {
+                let i = i as usize;
+                // Only one game is open at a time. Closing one above must not move this one away.
+                if let Some(open) = self.open.filter(|&o| o < i) {
+                    let count = self.groups().get(open).map_or(0, |g| g.1.len());
+                    let rows = self.listed(count) + usize::from(self.listed(count) < count);
+                    self.list_scroll = (self.list_scroll - rows as f32 * PRESET_ROW).max(0.0);
+                }
+                self.open = (self.open != Some(i)).then_some(i);
+                self.all = false;
+            }
+            Act::More => {
+                self.all = true;
+                self.focus = None;
+            }
+            Act::Session(i) => {
+                self.session = i as usize;
+                self.wants.load = Some(self.session);
+                self.go(Report);
+                self.focus = Some(Act::Go(Sessions));
             }
             Act::Why(cause) => {
                 self.why = (self.why != Some(cause)).then_some(cause);
@@ -786,7 +855,10 @@ impl App {
         self.focus = Some(act);
         let Some(hit) = self.frame.hits.iter().rev().find(|h| h.act == act).copied() else { return };
         let into = |r: Rect, view: Rect| (r.bottom() - view.bottom()).max(0.0) + (r.y - view.y).min(0.0);
-        if matches!(act, Act::Grip(_) | Act::Flip(_) | Act::Preset(_) | Act::Unignore(_) | Act::Font(_)) {
+        if matches!(
+            act,
+            Act::Grip(_) | Act::Flip(_) | Act::Preset(_) | Act::Unignore(_) | Act::Font(_) | Act::Group(_) | Act::More | Act::Session(_)
+        ) {
             self.scroll_list(into(hit.r, self.frame.list));
         } else if hit.clip == self.frame.body {
             let room = (self.frame.body_h - self.frame.body.h).max(0.0);
@@ -826,7 +898,7 @@ impl App {
             (Key::Escape, _) => match self.menu.take() {
                 Some(menu) => self.focus = Some(Act::Open(menu)),
                 None if self.screen.editing() => self.act(Act::Cancel),
-                None if self.screen == Details => self.go(Report),
+                None if matches!(self.screen, Details | Sessions) => self.go(Report),
                 None if self.screen == Ignored => self.go(Settings),
                 None => self.focus = None,
             },
@@ -989,7 +1061,6 @@ fn from_mix([hue, strength, light]: [u16; 3]) -> u32 {
 /// Where the keyboard lands when a menu opens.
 fn first_choice(app: &App, menu: Menu) -> Act {
     let now = match menu {
-        Menu::Session => app.session as u8,
         Menu::Place => app.place().unwrap_or(0),
         Menu::Sensitivity => app.opts.sensitivity,
         Menu::Keep => app.opts.keep,

@@ -248,7 +248,9 @@ impl Writer {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Entry {
     pub path: PathBuf,
-    pub title: String,
+    pub game: String,
+    /// The day and time it started, in words.
+    pub when: String,
 }
 
 fn start_of(path: &Path) -> Option<u64> {
@@ -269,7 +271,7 @@ pub fn list(folder: &Path, most: usize) -> Vec<Entry> {
         let mut head = vec![];
         fs::File::open(&path).ok()?.take(256).read_to_end(&mut head).ok()?;
         let game = Reader(&head).header()?.game;
-        Some(Entry { title: format!("{game}, {}", when(start, now)), path })
+        Some(Entry { game, when: when(start, now), path })
     };
     found.into_iter().filter_map(entry).take(most).collect()
 }
@@ -414,7 +416,7 @@ pub mod tests {
             Writer::new(&f, game, now() - age).unwrap().flush().unwrap();
         }
         fs::write(f.join("notes.txt"), "mine").unwrap();
-        let names = |most| list(&f, most).iter().map(|e| e.title.split(',').next().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |most| list(&f, most).iter().map(|e| e.game.clone()).collect::<Vec<_>>();
         assert_eq!(names(9), ["New", "Middle", "Old"]);
         assert_eq!(names(1), ["New"]);
         prune(&f, 90);

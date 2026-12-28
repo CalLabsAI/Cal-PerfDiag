@@ -13,7 +13,7 @@ pub fn to_text(o: &Options) -> String {
     let n = u8::from;
     let _ = write!(
         s,
-        "\nshow={}\nauto={}\ntray={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
+        "\nplain=1\nshow={}\nauto={}\ntray={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
         n(o.show), n(o.auto), n(o.tray), o.sensitivity, o.keep, o.theme, o.current, o.height
     );
     for k in &o.keys {
@@ -94,10 +94,12 @@ pub fn from_text(text: &str) -> Options {
     }
     // The number of presets so far, and the one that style lines belong to.
     let (mut n, mut last) = (0, None);
+    let mut plain = false;
     for (key, value) in lines.filter_map(|l| l.split_once('=')) {
         let number = value.trim().parse::<usize>().ok();
         let choice = |count: usize, old: u8| number.filter(|v| *v < count).map_or(old, |v| v as u8);
         match key {
+            "plain" => plain = true,
             "show" => o.show = choice(2, o.show as u8) == 1,
             "auto" => o.auto = choice(2, o.auto as u8) == 1,
             "tray" => o.tray = choice(2, o.tray as u8) == 1,
@@ -147,6 +149,13 @@ pub fn from_text(text: &str) -> Options {
             _ => {}
         }
     }
+    if !plain {
+        // Up to 0.1.1 these started with dot lettering, so they move to the new default once.
+        // Advanced never did, so there it was a choice.
+        for p in o.presets[1..BUILT_IN.len()].iter_mut().filter(|p| p.cfg.font == Font::Dots) {
+            p.cfg.font = Font::Plain;
+        }
+    }
     if o.current >= o.presets.len() {
         o.current = 1;
     }
@@ -182,7 +191,7 @@ mod tests {
         (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
         o.presets[0].cfg.reorder(18, 0);
         let font = Font::Installed(Family::new("Segoe UI Black").unwrap());
-        o.presets[2].cfg.font = Font::Plain;
+        o.presets[2].cfg.font = Font::Dots;
         let cfg = Cfg { on: 0, x: 37, colours: [0x123456; 7], font, bold: true, outline: true, pad: 0, round: 20, ..built_in(3) };
         o.presets.push(Preset { name: "Racing = 2 | é".into(), cfg });
         assert_eq!(from_text(&to_text(&o)), o);
@@ -197,6 +206,19 @@ mod tests {
         let old = new.replace("\ntray=1", "");
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
+    }
+
+    #[test]
+    fn older_settings_move_to_the_plain_font_once() {
+        let mut o = Options::default();
+        o.presets.iter_mut().for_each(|p| p.cfg.font = Font::Dots);
+        o.presets[2].cfg.font = Font::Installed(Family::new("Arial").unwrap());
+        o.presets.push(Preset { name: "Mine".into(), cfg: Cfg { font: Font::Dots, ..built_in(1) } });
+        let new = to_text(&o);
+        assert_eq!(from_text(&new), o, "dots chosen since then are kept");
+        let moved = from_text(&new.replace("\nplain=1", ""));
+        let fonts: Vec<Font> = moved.presets.iter().map(|p| p.cfg.font).collect();
+        assert_eq!(fonts, [Font::Dots, Font::Plain, o.presets[2].cfg.font, Font::Plain, Font::Dots]);
     }
 
     #[test]

@@ -101,6 +101,7 @@ pub fn draw(app: &App, c: &mut Canvas) -> Frame {
         Screen::Live => v.live(y),
         Screen::Report => v.report(y),
         Screen::Details => v.details(y),
+        Screen::Sessions => v.sessions(y),
         Screen::Overlay => v.overlay(y),
         Screen::Settings => v.settings(y),
         Screen::Ignored => v.ignored(y),
@@ -164,6 +165,31 @@ impl View<'_> {
         self.c.frame(r, 4.0, 1.0, if hot { self.ink.calm } else { self.ink.outline });
         self.say(LEFT + 15.0, r.mid(), s, if hot { self.ink.strong } else { self.ink.text });
         r.right()
+    }
+
+    /// The button that starts or stops a recording. It is filled, so that it stands out from the rest.
+    fn record(&mut self, right: f32) {
+        let (ink, on) = (self.ink, self.app.live.recording);
+        let r = Rect::new(LEFT, self.end - 44.0, right - LEFT, 44.0);
+        let hot = self.hit(Act::Record, r);
+        self.c.round(r, 4.0, if on { ink.hot } else { ink.lit }, if hot { 220 } else { 255 });
+        let s = if on { "Stop recording" } else { "Start recording" };
+        let x = r.x + (r.w - 22.0 - font::width(Face::Text, 15.0, s)) / 2.0;
+        if on {
+            self.c.round(Rect::new(x, r.mid() - 5.5, 11.0, 11.0), 1.5, ink.back, 255);
+        } else {
+            self.c.circle(x + 5.5, r.mid(), 6.0, ink.back);
+        }
+        self.c.text(Face::Text, 15.0, x + 22.0, r.mid(), s, ink.back);
+    }
+
+    /// A dotted arrow that points right, or down when what it belongs to is open.
+    fn arrow(&mut self, x: f32, mid: f32, open: bool, ink: u32) {
+        for i in 0..5 {
+            let (along, across) = ((i as f32 - 2.0) * 2.6, (1.0 - (i as f32 - 2.0).abs()) * 2.6);
+            let (dx, dy) = if open { (along, across) } else { (across, along) };
+            self.c.circle(x + dx, mid + dy, 1.3, ink);
+        }
     }
 
     /// A large dot when chosen, and a small one when not.
@@ -262,6 +288,17 @@ impl View<'_> {
     fn live(&mut self, y: f32) {
         let (ink, live) = (self.ink, &self.app.live);
         if live.game.is_empty() {
+            if !live.attaching.is_empty() {
+                self.c.text_fit(S, LEFT, y + 9.5, WIDE, &format!("Attaching to {}", live.attaching), ink.text);
+                let done = 40 * live.looks as usize / LOOKS as usize;
+                for i in 0..40 {
+                    let (size, shade) = if i < done { (3.2, ink.lit) } else { (1.5, ink.edge) };
+                    self.c.circle(LEFT + 4.0 + i as f32 * (WIDE - 8.0) / 39.0, y + 38.0, size, shade);
+                }
+                let note = if live.front { "Checking that it draws steadily. This takes two seconds." } else { "Paused. Go back to the game to finish." };
+                self.say(LEFT, y + 66.0, note, ink.muted);
+                return;
+            }
             if let (None, Some(i)) = (live.problem, self.app.skipped()) {
                 self.c.text_fit(S, LEFT, y + 9.5, WIDE, &format!("Skipping {}", live.skipped), ink.text);
                 self.say(LEFT, y + 34.0, "It was marked as not a game, so it is not measured.", ink.muted);
@@ -281,18 +318,21 @@ impl View<'_> {
             return;
         }
         self.c.text_fit(S, LEFT, y + 9.5, 230.0, &live.game, ink.text);
-        let state = if live.recording { format!("Recording, {}", clock(live.seconds)) } else { "Not recording".into() };
-        self.say_right(RIGHT, y + 9.5, &state, ink.muted);
+        if live.recording {
+            let state = format!("Recording, {}", clock(live.seconds));
+            self.say_right(RIGHT, y + 9.5, &state, ink.text);
+            self.c.circle(RIGHT - font::width(Face::Text, S, &state) - 12.0, y + 9.5, 4.0, ink.hot);
+        } else {
+            self.say_right(RIGHT, y + 9.5, "Not recording", ink.muted);
+        }
         if self.app.covered() {
             self.say(LEFT, y + 32.0, "Overlay hidden. Set the game to borderless.", ink.muted);
         }
         let fps = &live.values[0];
         self.big(104.0, LEFT, y + 88.0, fps);
         self.say(LEFT + 12.0 + font::width(Face::Dots, 104.0, fps), y + 116.0, "FPS", ink.muted);
-        for (x, &n) in live.history.iter().enumerate() {
-            self.column(x, y + 153.0, n as usize, ink.muted);
-        }
-        self.c.text(Face::Text, 12.0, LEFT, y + 247.0, "Last 30 seconds", ink.muted);
+        self.graph(Rect::new(LEFT, y + 156.0, WIDE - 52.0, 76.0));
+        self.c.text(Face::Text, 12.0, LEFT, y + 250.0, "Frame time, last 30 seconds", ink.muted);
         for (i, [name, value, note]) in live.rows.iter().enumerate() {
             let y = y + 274.0 + i as f32 * 36.0;
             self.rule(y);
@@ -300,9 +340,28 @@ impl View<'_> {
             self.say(LEFT + 130.0, y + 18.0, value, ink.text);
             self.say_right(RIGHT, y + 18.0, note, ink.muted);
         }
-        self.button(Act::Record, if live.recording { "Stop recording" } else { "Start recording" });
         let last = "Not a game";
-        self.word(Act::NotGame, RIGHT - font::width(Face::Text, S, last), self.end - BUTTON / 2.0, last, ink.muted);
+        let x = RIGHT - font::width(Face::Text, S, last);
+        self.record(x - 20.0);
+        self.word(Act::NotGame, x, self.end - 22.0, last, ink.muted);
+    }
+
+    /// The live frame times as a line, with a scale in milliseconds beside it. New ones come in on the right.
+    fn graph(&mut self, r: Rect) {
+        let (ink, list) = (self.ink, &self.app.live.history);
+        let top = graph_top(list);
+        for part in [0.0, 0.5, 1.0] {
+            let y = r.bottom() - part * r.h;
+            self.c.rule(r.x, y, r.w, 1.0, ink.line);
+            self.c.text_right(Face::Text, 12.0, RIGHT, y, &format!("{} ms", top * part), ink.muted);
+        }
+        let step = r.w / (HISTORY - 1) as f32;
+        let first = r.right() - list.len().saturating_sub(1) as f32 * step;
+        let points: Vec<_> =
+            list.iter().enumerate().map(|(i, ms)| (first + i as f32 * step, r.bottom() - ms / top * r.h)).collect();
+        if points.len() > 1 {
+            self.c.line(&points, 1.4, ink.lit);
+        }
     }
 
     /// One of the 60 columns in a dotted timeline.
@@ -322,7 +381,14 @@ impl View<'_> {
             self.say(LEFT, y + 34.0, "Play a game with this open to get a report.", ink.muted);
             return;
         };
-        self.menu(Menu::Session, Rect::new(LEFT, y, WIDE, 30.0), &s.title);
+        let r = Rect::new(LEFT, y, WIDE, 30.0);
+        let hot = self.hit(Act::Go(Screen::Sessions), r);
+        let all = "All reports";
+        let wide = font::width(Face::Text, S, all) + 20.0;
+        self.c.text_fit(S, LEFT, r.mid(), WIDE - wide - 14.0, &s.title, if hot { ink.strong } else { ink.text });
+        self.say(RIGHT - wide, r.mid(), all, if hot { ink.strong } else { ink.muted });
+        self.arrow(RIGHT - 5.0, r.mid(), false, ink.text);
+        self.c.rule(LEFT, y + 29.0, WIDE, 1.0, ink.edge);
 
         self.big(72.0, LEFT, y + 81.0, &s.average.to_string());
         self.say(LEFT, y + 129.5, "Average FPS", ink.muted);
@@ -389,6 +455,67 @@ impl View<'_> {
             Some(false) => "Could not export here",
         };
         self.word(Act::Export, x + 20.0, self.end - BUTTON / 2.0, text, ink.muted);
+    }
+
+    /// Past reports, gathered by game and folded away, so that a long list stays short.
+    fn sessions(&mut self, y: f32) {
+        let (ink, app) = (self.ink, self.app);
+        let groups = app.groups();
+        let (back, mid) = ("Back", y + 15.0);
+        let w = font::width(Face::Text, S, back);
+        // The Report tab above does the same, so only that one takes part in the Tab order.
+        let hot = self.put(Act::Go(Screen::Report), Rect::new(LEFT - 4.0, y, w + 8.0, 30.0), false);
+        self.say(LEFT, mid, back, if hot { ink.strong } else { ink.muted });
+        self.say(LEFT + w + 12.0, mid, "All reports", ink.text);
+        let some = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+        let total = format!("{}, {}", some(app.entries.len(), "report"), some(groups.len(), "game"));
+        self.say_right(RIGHT, mid, &total, ink.muted);
+
+        let open = app.open.and_then(|g| groups.get(g)).map_or(0, |g| g.1.len());
+        let rows = groups.len() + app.listed(open) + usize::from(app.listed(open) < open);
+        let full = rows as f32 * PRESET_ROW;
+        let list = Rect::new(LEFT, y + 40.0, WIDE, full.min(self.end - y - 40.0));
+        let first = self.begin_list(list, full);
+        let (mut at, right) = (first, RIGHT - 12.0);
+        let mut row = || {
+            at += PRESET_ROW;
+            Rect::new(LEFT, at - PRESET_ROW, WIDE - 12.0, PRESET_ROW)
+        };
+        for (g, (game, own)) in groups.iter().enumerate() {
+            let r = row();
+            self.rule(r.y);
+            let (alone, open) = (own.len() == 1, app.open == Some(g));
+            let hot = self.hit(if alone { Act::Session(own[0] as u16) } else { Act::Group(g as u16) }, r);
+            if alone {
+                self.mark(LEFT + 7.0, r.mid(), own[0] == app.session);
+            } else {
+                self.arrow(LEFT + 7.0, r.mid(), open, ink.text);
+            }
+            self.c.text_fit(S, LEFT + 24.0, r.mid(), 160.0, game, if hot { ink.strong } else { ink.text });
+            if !open {
+                self.say(LEFT + 194.0, r.mid(), &app.entries[own[0]].when, ink.muted);
+            }
+            if !alone {
+                self.say_right(right, r.mid(), &some(own.len(), "report"), ink.muted);
+            }
+            if !open {
+                continue;
+            }
+            for &i in &own[..app.listed(own.len())] {
+                let r = row();
+                let hot = self.hit(Act::Session(i as u16), r);
+                self.mark(LEFT + 31.0, r.mid(), i == app.session);
+                let shade = if hot || i == app.session { ink.strong } else { ink.soft };
+                self.say(LEFT + 48.0, r.mid(), &app.entries[i].when, shade);
+            }
+            let more = own.len() - app.listed(own.len());
+            if more > 0 {
+                let r = row();
+                let hot = self.hit(Act::More, r);
+                self.say(LEFT + 48.0, r.mid(), &format!("Show {more} older"), if hot { ink.strong } else { ink.muted });
+            }
+        }
+        self.end_list(first);
     }
 
     fn details(&mut self, y: f32) {
@@ -763,7 +890,6 @@ impl View<'_> {
         let ink = self.ink;
         let Some(from) = self.f.hits.iter().find(|h| h.act == Act::Open(menu)).map(|h| h.r) else { return };
         let items: Vec<&str> = match menu {
-            Menu::Session => self.app.entries.iter().map(String::as_str).collect(),
             Menu::Sensitivity => SENSITIVITY.to_vec(),
             Menu::Keep => KEEP.to_vec(),
             Menu::Theme => THEME.to_vec(),
@@ -808,7 +934,6 @@ impl View<'_> {
             }
             _ => {
                 let now = match menu {
-                    Menu::Session => self.app.session,
                     Menu::Sensitivity => self.app.opts.sensitivity as usize,
                     Menu::Keep => self.app.opts.keep as usize,
                     _ => self.app.opts.theme as usize,
@@ -825,6 +950,16 @@ impl View<'_> {
             }
         }
     }
+}
+
+/// The top of the live graph in milliseconds: 20, or as many doublings as the slowest frame needs.
+fn graph_top(list: &[f32]) -> f32 {
+    let most = list.iter().fold(0f32, |a, &b| a.max(b)).min(1e4);
+    let mut top = 20.0;
+    while top < most {
+        top *= 2.0;
+    }
+    top
 }
 
 #[cfg(test)]
@@ -869,7 +1004,7 @@ mod tests {
     #[test]
     fn every_screen_draws_at_every_size() {
         use Screen::*;
-        for screen in [Live, Report, Details, Overlay, Readings, Text, Colours, Layout, Settings, Ignored] {
+        for screen in [Live, Report, Details, Sessions, Overlay, Readings, Text, Colours, Layout, Settings, Ignored] {
             for (theme, height) in [(0, HEIGHT), (1, 300.0), (0, 1400.0)] {
                 let mut app = App::sample(Options { theme, ..Options::default() });
                 app.act(Act::Go(screen));
@@ -889,7 +1024,7 @@ mod tests {
     #[test]
     fn a_new_user_sees_sensible_screens() {
         use Screen::*;
-        for screen in [Live, Report, Details, Overlay, Settings, Ignored] {
+        for screen in [Live, Report, Details, Sessions, Overlay, Settings, Ignored] {
             let mut app = App::new(Options::default());
             app.act(Act::Go(screen));
             show(&mut app, HEIGHT);
@@ -1023,9 +1158,9 @@ mod tests {
         assert_eq!((app.why, app.picked), (Some(Cause::VideoMemory), 4));
         click(&mut app, Act::Mark(2));
         assert_eq!((app.why, app.picked), (None, 2));
-        click(&mut app, Act::Open(Menu::Session));
-        click(&mut app, Act::Pick(Menu::Session, 2));
-        assert_eq!((app.session, app.menu, app.wants.load), (2, None, Some(2)));
+        click(&mut app, Act::Go(Screen::Sessions));
+        click(&mut app, Act::Session(2));
+        assert_eq!((app.session, app.screen, app.wants.load), (2, Screen::Report, Some(2)));
         app.set_report(sample::sessions().pop());
         show(&mut app, HEIGHT);
         assert!(app.picked < app.report.as_ref().unwrap().stutters.len());
@@ -1037,14 +1172,85 @@ mod tests {
     #[test]
     fn a_menu_closes_on_a_second_click_and_on_a_click_elsewhere() {
         let mut app = start();
-        click(&mut app, Act::Open(Menu::Session));
+        click(&mut app, Act::Go(Screen::Settings));
+        click(&mut app, Act::Open(Menu::Theme));
         assert!(app.menu.is_some());
-        click(&mut app, Act::Open(Menu::Session));
+        click(&mut app, Act::Open(Menu::Theme));
         assert!(app.menu.is_none());
-        click(&mut app, Act::Open(Menu::Session));
+        click(&mut app, Act::Open(Menu::Theme));
         app.pointer_down(5.0, 640.0);
         app.pointer_up(5.0, 640.0);
         assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn a_long_list_of_reports_is_folded_by_game() {
+        let mut app = start();
+        app.set_entries(sample::entries());
+        click(&mut app, Act::Go(Screen::Sessions));
+        let rows = |app: &App| {
+            let own = |a: Act| matches!(a, Act::Session(_) | Act::Group(_) | Act::More);
+            app.frame.hits.iter().filter(|h| own(h.act)).map(|h| h.act).collect::<Vec<_>>()
+        };
+        let named: Vec<_> = app.groups().iter().map(|g| (g.0, g.1.len())).collect();
+        assert_eq!(named, [("Sample Game", 20), ("Second Game", 7), ("A Game With A Rather Long Name", 7), ("Third Game", 6)]);
+        let sessions = |ids: &[u16]| ids.iter().map(|&i| Act::Session(i)).collect::<Vec<_>>();
+        let rest = [Act::Group(1), Act::Group(2), Act::Group(3)];
+        assert_eq!(rows(&app), [&[Act::Group(0)][..], &sessions(&[0, 2, 4, 6, 8]), &[Act::More], &rest].concat());
+        click(&mut app, Act::More);
+        assert_eq!(rows(&app).len(), 24);
+        app.wheel(200.0, 400.0, 9999.0);
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Group(3));
+        assert_eq!((app.open, app.list_scroll, rows(&app).len()), (Some(3), 0.0, 10), "six are not worth folding");
+        click(&mut app, Act::Group(3));
+        assert_eq!((app.open, rows(&app).len()), (None, 4));
+        // An older report is still in view when the list is opened again.
+        app.session = 38;
+        app.act(Act::Go(Screen::Sessions));
+        show(&mut app, HEIGHT);
+        assert!(app.all);
+        let chosen = app.frame.hits.iter().find(|h| h.act == Act::Session(38)).unwrap();
+        assert!(chosen.r.y >= app.frame.list.y && chosen.r.bottom() <= app.frame.list.bottom());
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Report);
+    }
+
+    #[test]
+    fn a_game_with_one_report_opens_at_once() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Sessions));
+        assert_eq!(app.groups().len(), 2);
+        click(&mut app, Act::Session(2));
+        app.act(Act::Go(Screen::Sessions));
+        assert_eq!((app.open, app.session), (None, 2));
+    }
+
+    #[test]
+    fn attaching_is_shown_until_the_game_is_ready() {
+        let mut app = start();
+        app.act(Act::Go(Screen::Live));
+        app.live = Live::default();
+        let waiting = show(&mut app, HEIGHT).px;
+        let mut seen = vec![waiting];
+        for (looks, front) in [(1, true), (2, true), (2, false), (LOOKS, true)] {
+            app.live = Live { attaching: "Sample Game".into(), looks, front, ..Default::default() };
+            seen.push(show(&mut app, HEIGHT).px);
+            assert!(!app.overlay_on() && app.frame.hits.iter().all(|h| h.act != Act::Record));
+        }
+        assert!((1..seen.len()).all(|i| !seen[..i].contains(&seen[i])));
+    }
+
+    #[test]
+    fn the_live_graph_has_room_for_every_frame() {
+        assert_eq!([&[][..], &[7.0], &[20.0, 3.0], &[20.1], &[36.0], &[5000.0]].map(graph_top), [20.0, 20.0, 20.0, 40.0, 40.0, 5120.0]);
+        assert_eq!(graph_top(&[f32::INFINITY]), 10240.0);
+        let mut app = start();
+        app.act(Act::Go(Screen::Live));
+        for history in [vec![], vec![7.0], vec![7.0; 2], vec![5000.0; HISTORY]] {
+            app.live.history = history;
+            show(&mut app, HEIGHT);
+        }
     }
 
     #[test]
@@ -1166,7 +1372,7 @@ mod tests {
 
     #[test]
     fn everything_is_reachable_by_keyboard() {
-        for screen in [Screen::Live, Screen::Report, Screen::Overlay, Screen::Readings, Screen::Text, Screen::Colours, Screen::Layout, Screen::Settings] {
+        for screen in [Screen::Live, Screen::Report, Screen::Sessions, Screen::Overlay, Screen::Readings, Screen::Text, Screen::Colours, Screen::Layout, Screen::Settings] {
             let mut app = start();
             app.act(Act::Go(screen));
             show(&mut app, HEIGHT);
@@ -1248,6 +1454,22 @@ mod tests {
         type Set = Box<dyn Fn(&mut App)>;
         let views: Vec<(&str, Set)> = vec![
             ("live", Box::new(|a| a.act(Act::Go(Live)))),
+            ("live-stopped", Box::new(|a| {
+                a.live.recording = false;
+                a.act(Act::Go(Live));
+            })),
+            ("live-attaching", Box::new(|a| {
+                a.live = crate::model::Live { attaching: "Sample Game".into(), looks: 2, front: true, ..Default::default() };
+                a.act(Act::Go(Live));
+            })),
+            ("live-light", Box::new(|a| {
+                a.opts.theme = 1;
+                a.act(Act::Go(Live));
+            })),
+            ("reports", Box::new(|a| {
+                a.set_entries(sample::entries());
+                a.act(Act::Go(Sessions));
+            })),
             ("live-exclusive", Box::new(|a| {
                 a.live.exclusive = true;
                 a.act(Act::Go(Live));
@@ -1304,7 +1526,7 @@ mod tests {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shots");
         std::fs::create_dir_all(&folder).unwrap();
         let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
-        let mut sheet = Canvas::new(w * 5 + 96, h * 2 + 48, 1.0, Some(0x3a4a55));
+        let mut sheet = Canvas::new(w * 5 + 96, h * 4 + 80, 1.0, Some(0x3a4a55));
         for (i, (name, set)) in views.into_iter().enumerate() {
             let mut app = start();
             set(&mut app);

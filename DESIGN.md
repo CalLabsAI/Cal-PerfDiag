@@ -1,6 +1,6 @@
 # Cal - PerfDiag design
 
-Design version 0.7.1, 28 December 2026. Status: approved. App version 0.1.1 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
+Design version 0.7.2, 28 December 2026. Status: approved. App version 0.1.8 has the window, the overlay, capture, recording and analysis. "Not built yet" below lists what is missing.
 
 ## What it is
 
@@ -53,7 +53,7 @@ Discord moved its overlay to the same kind of separate window, and says this avo
 
 ## How it works
 
-1. **Find the game.** Look for the foreground app that draws at least 20 frames a second for 2 seconds in a window of at least 640 by 360. Browsers, video players and common desktop apps are ignored. "Not a game" on the Live tab ignores any other app, and the Live tab says so and offers to undo it when that app is used again.
+1. **Find the game.** Look for the foreground app that draws at least 20 frames a second for 2 seconds in a window of at least 640 by 360. While it checks, the Live tab says which game it is attaching to and how far it is. Browsers, video players and common desktop apps are ignored. "Not a game" on the Live tab ignores any other app, and the Live tab says so and offers to undo it when that app is used again.
 2. **Record.** Save the time of every frame. Sample system figures 4 times a second, processes twice a second, and GPU temperature, power and clock once a second.
 3. **Finish.** Stop when the game closes. Leave out time spent minimised or in another window, and pauses longer than 5 seconds. Games shorter than 20 seconds are not kept.
 4. **Analyse.** Find stutters, compare each with normal play, and rank the causes.
@@ -105,8 +105,8 @@ These are matches in time, not proof. The report uses wording such as "lines up 
 
 The app is one small window, 440 by 660 pixels at normal scaling. It can be made taller, and it remembers its position. There are four tabs. Less common options open inside the same window, with a Back button.
 
-- **Live:** current game, FPS, the last 30 seconds, main readings, and a start or stop button.
-- **Report:** opens on the latest game. A list at the top switches to past sessions.
+- **Live:** the game being attached to, then the current game, FPS, the last 30 seconds, main readings, and a large start or stop button. The last 30 seconds are a line of frame times with a scale in milliseconds, which shows the slowest frame in each tenth of a second.
+- **Report:** opens on the latest game. "All reports" at the top opens the list of past sessions. It is gathered by game, with one game open at a time and its five newest reports shown until you ask for the older ones.
 - **Overlay:** on or off, a preview you can drag the overlay around in, the preset list, position, size and visibility. "Edit preset" and "New preset" open the editor.
 - **Settings:** automatic recording, keep running when closed, stutter sensitivity, storage, theme, shortcuts, ignored apps and settings per game.
 
@@ -124,11 +124,12 @@ The app is one small window, 440 by 660 pixels at normal scaling. It can be made
 | Preset | Shows | Look |
 |---|---|---|
 | Advanced | Every reading the PC provides | Small plain text in three columns, dark panel |
-| Standard | FPS, 1% low, frame graph, GPU use and temperature, CPU, RAM | Dot lettering, dark panel |
+| Standard | FPS, 1% low, frame graph, GPU use and temperature, CPU, RAM | Plain text, dark panel |
 | Minimal | FPS and 1% low | One short row, light panel |
 | Cinema | The FPS number only | No label or panel, 18% visible, top right |
 
 - Standard is the default.
+- All four use Cal Plain. Settings from 0.1.1 and earlier move Standard, Minimal and Cinema from Cal Dots to Cal Plain once. Presets you made keep their font.
 - Ctrl + Shift + P moves to the next preset while you play. The app only claims this shortcut and the move shortcut while the overlay is showing, so other programs can use them the rest of the time.
 - The four built-in presets can be edited, and reset to their original.
 - "New preset" starts from a copy of the current one. You can name it, change it and delete it. There is no set limit on how many you make.
@@ -180,7 +181,7 @@ Controls are drawn by the app and follow the logo:
 - **Switches and checkboxes** are a small dot when off and a large dot when on.
 - Every control also works with the keyboard and shows a clear focus outline.
 
-The app window uses colour only for the selected stutter. The overlay uses whatever colours you choose.
+The app window uses colour only for the selected stutter and for a recording in progress. The overlay uses whatever colours you choose.
 
 Chosen logo: **Stutter spike**, a smooth line of dots with one tall spike. The source file is `Cal-PerfDiag.svg`.
 
@@ -214,7 +215,7 @@ Measured on 27 December 2026, at 100% scaling. The recording figures come from l
 
 - Settings for each game.
 - Export as JSON or an image. CSV works.
-- Renaming, comparing and deleting sessions from the list. The list shows the latest 14.
+- Renaming, comparing and deleting sessions from the list. The list shows the latest 300.
 - Custom stutter limits, custom labels, overlay alerts, and exporting or importing profiles.
 - A fallback when the app's folder cannot be written. The app says so in Settings and does not record.
 

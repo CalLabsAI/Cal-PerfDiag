@@ -4,7 +4,7 @@
 //! when there is something new, and capture never waits for it.
 use crate::analyse::{Spotter, size};
 use crate::font;
-use crate::model::{Live, Problem, READINGS};
+use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
 use crate::trace::{self, Present, Refused, Trace};
@@ -173,9 +173,6 @@ fn pick_chain(frames: &[Present], pid: u32, now: Option<u64>) -> Option<u64> {
     best.map(|c| c.0).or(now).or(counts.first().map(|c| c.0))
 }
 
-/// Looks in a row that must see steady drawing. Together they take two seconds.
-const LOOKS: u8 = 4;
-
 /// Notices when the window being used has drawn steadily for a while.
 #[derive(Default)]
 struct Finder {
@@ -189,7 +186,7 @@ impl Finder {
         let chain = pick_chain(frames, front.pid, None);
         let n = frames.iter().filter(|f| f.pid == front.pid && Some(f.chain) == chain).count();
         let steady = front.pid != 0 && front.big && n as f32 >= 20.0 * seconds;
-        self.good = if !steady { 0 } else if front.pid == self.pid { self.good + 1 } else { 1 };
+        self.good = if !steady { 0 } else if front.pid == self.pid { (self.good + 1).min(LOOKS) } else { 1 };
         self.pid = front.pid;
         self.good >= LOOKS
     }
@@ -227,7 +224,7 @@ impl Lengths {
 
 /// Pauses longer than this are loading or a frozen window, not a frame.
 const BREAK: f64 = 5.0;
-const COLUMNS: usize = 60;
+/// Tenths of a second in the overlay's graph.
 const POINTS: usize = 40;
 
 /// Everything measured about the current game. Knows nothing about Windows.
@@ -244,8 +241,7 @@ struct Play {
     spotter: Spotter,
     stutters: u32,
     slow_end: f64,
-    /// Slowest frame in each half second, and in each tenth, for the two graphs.
-    halves: VecDeque<f32>,
+    /// Slowest frame in each tenth of a second, for the graphs.
     tenths: VecDeque<f32>,
 }
 
@@ -276,7 +272,6 @@ impl Play {
             spotter: Spotter::new(sensitivity),
             stutters: 0,
             slow_end: f64::MIN,
-            halves: VecDeque::new(),
             tenths: VecDeque::new(),
         }
     }
@@ -313,8 +308,7 @@ impl Play {
         self.clock += time;
         self.recent.push_back((self.clock, ms));
         self.lengths.add(ms);
-        slot(&mut self.halves, COLUMNS, before, self.clock, 0.5, ms);
-        slot(&mut self.tenths, POINTS, before, self.clock, 0.1, ms);
+        slot(&mut self.tenths, HISTORY, before, self.clock, 0.1, ms);
         if self.spotter.slow(ms) {
             self.stutters += u32::from(before - self.slow_end > 0.25);
             self.slow_end = self.clock;
@@ -337,9 +331,9 @@ impl Play {
         live.values[3] = format!("{frame:.1} ms");
         live.values[15] = self.stutters.to_string();
         let top = self.spotter.normal().unwrap_or(16.7) * 4.0;
-        live.graph = self.tenths.iter().map(|v| (v / top).min(1.0)).collect();
-        live.history = vec![0; COLUMNS - self.halves.len()];
-        live.history.extend(self.halves.iter().map(|v| ((v / 6.0).round() as u8).clamp(1, 12)));
+        let recent = self.tenths.iter().skip(self.tenths.len().saturating_sub(POINTS));
+        live.graph = recent.map(|v| (v / top).min(1.0)).collect();
+        live.history = self.tenths.iter().copied().collect();
         let note = if self.stutters > 0 { format!("last at {}", crate::model::clock(self.slow_end as u32)) } else { String::new() };
         live.rows[4] = ["Stutters".into(), self.stutters.to_string(), note];
     }
@@ -398,12 +392,23 @@ struct Game {
     turn: u32,
 }
 
+/// The app being watched before it counts as found.
+struct Found {
+    pid: u32,
+    window: isize,
+    exe: String,
+    name: String,
+}
+
 struct Worker<'a> {
     link: &'a Link,
     folder: PathBuf,
     window: isize,
     freq: i64,
     finder: Finder,
+    found: Option<Found>,
+    /// What the window last heard about `found`: the looks done, and whether it was in front.
+    told: Option<(u8, bool)>,
     game: Option<Game>,
     finished: bool,
     /// The app in front that is not a game, and how many apps were ignored at the time.
@@ -413,7 +418,7 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     fn new(link: &'a Link, folder: PathBuf, window: isize) -> Self {
-        Self { link, folder, window, freq: trace::frequency(), finder: Finder::default(), game: None, finished: false, passed: (0, 0), skipped: String::new() }
+        Self { link, folder, window, freq: trace::frequency(), finder: Finder::default(), found: None, told: None, game: None, finished: false, passed: (0, 0), skipped: String::new() }
     }
 
     /// Waits, and returns the orders, or `None` when the app is closing.
@@ -479,28 +484,55 @@ impl<'a> Worker<'a> {
         self.end();
     }
 
+    /// Tells the window how far attaching has come, if that changed. `None` gives up.
+    fn attaching(&mut self, now: Option<(u8, bool)>) {
+        if self.told == now {
+            return;
+        }
+        self.told = now;
+        let mut live = Live::default();
+        match (now, &self.found) {
+            (Some((looks, front)), Some(f)) => (live.attaching, live.looks, live.front) = (f.name.clone(), looks, front),
+            _ => self.found = None,
+        }
+        self.tell(live);
+    }
+
     fn search(&mut self, frames: &[Present], seconds: f32, orders: &Orders) {
         let front = front();
-        if front.pid == std::process::id() || !self.finder.look(frames, front, seconds) {
-            return;
+        if front.pid == std::process::id() {
+            // Looking at this app only pauses it, unless the game was closed meanwhile.
+            let open = self.found.as_ref().is_some_and(|f| unsafe { IsWindow(f.window as HWND) } != 0);
+            return self.attaching(open.then_some((self.finder.good, false)));
         }
+        let ready = self.finder.look(frames, front, seconds);
         // Finding the name takes time, so an app that was passed over is not looked up again.
         let now = (front.pid, orders.ignored.len());
-        if self.passed == now {
-            return;
+        if self.finder.good == 0 || self.passed == now {
+            return self.attaching(None);
         }
-        let mut programs = Programs::default();
-        let Some(exe) = programs.name(front.pid) else { return };
-        if !is_game(&exe, &orders.ignored) {
-            self.passed = now;
-            if is_ignored(&exe, &orders.ignored) && self.skipped != exe {
-                self.skipped = exe;
-                self.tell(Live::default());
+        if self.found.as_ref().is_none_or(|f| f.pid != front.pid) {
+            let Some(exe) = Programs::default().name(front.pid) else { return self.attaching(None) };
+            if !is_game(&exe, &orders.ignored) {
+                self.passed = now;
+                self.attaching(None);
+                if is_ignored(&exe, &orders.ignored) && self.skipped != exe {
+                    self.skipped = exe;
+                    self.tell(Live::default());
+                }
+                return;
             }
+            self.passed = (0, 0);
+            self.skipped.clear();
+            self.told = None;
+            self.found = Some(Found { pid: front.pid, window: front.window, name: title(front.window, &exe), exe });
+        }
+        self.attaching(Some((self.finder.good, true)));
+        if !ready {
             return;
         }
-        self.passed = (0, 0);
-        self.skipped.clear();
+        let Some(Found { exe, .. }) = self.found.take() else { return };
+        self.told = None;
         let mut sensors = Sensors::new();
         let mut game = Game {
             pid: front.pid,
@@ -510,7 +542,7 @@ impl<'a> Worker<'a> {
             play: Play::new(self.freq, orders.sensitivity),
             reading: sensors.read(),
             sensors,
-            programs,
+            programs: Programs::default(),
             scan: None,
             exclusive: false,
             tape: None,
@@ -716,7 +748,8 @@ mod tests {
         p.fill(&mut live, end + FREQ / 10);
         let fps: f32 = live.values[0].parse().unwrap();
         assert!((125.0..=140.0).contains(&fps), "{fps}");
-        assert_eq!((live.history.len(), *live.history.last().unwrap()), (60, 12));
+        assert_eq!((live.history.last(), live.graph.len()), (Some(&100.0), POINTS));
+        assert!((110..=HISTORY).contains(&live.history.len()), "{}", live.history.len());
         assert_eq!(live.rows[4][1..], ["1", "last at 0:12"]);
         p.fill(&mut live, end + FREQ * 4);
         assert_eq!(live.values[0], "0", "a frozen game shows no frames");

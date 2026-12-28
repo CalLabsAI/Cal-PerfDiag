@@ -9,7 +9,7 @@ use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
 use crate::capture::{Capture, NEWS, Orders};
 use crate::record::{self, Entry};
-use crate::{analyse, store, view};
+use crate::{analyse, model, store, view};
 use std::{cell::RefCell, mem, ptr};
 use windows_sys::{
     Win32::{
@@ -65,8 +65,8 @@ fn with<T>(f: impl FnOnce(&mut Shell) -> T) -> Option<T> {
     SHELL.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// As many as fit in the session menu.
-const SESSIONS: usize = 14;
+/// The most reports in the list. The start of each file is read, so this keeps opening quick.
+const SESSIONS: usize = 300;
 
 fn sessions_folder() -> std::path::PathBuf {
     store::folder().unwrap_or_default().join("sessions")
@@ -277,8 +277,8 @@ fn orders(app: &App) -> Orders {
 fn list_sessions() {
     with(|s| {
         s.sessions = record::list(&sessions_folder(), SESSIONS);
-        s.app.entries = s.sessions.iter().map(|e| e.title.clone()).collect();
-        s.app.session = 0;
+        let entry = |e: &Entry| model::Entry { game: e.game.clone(), when: e.when.clone() };
+        s.app.set_entries(s.sessions.iter().map(entry).collect());
         load(s, 0);
     });
 }
@@ -288,7 +288,7 @@ fn read(s: &Shell, i: usize) -> Option<record::Recording> {
 }
 
 fn load(s: &mut Shell, i: usize) {
-    let title = s.app.entries.get(i).cloned().unwrap_or_default();
+    let title = s.app.entries.get(i).map(model::Entry::title).unwrap_or_default();
     let report = read(s, i).map(|rec| analyse::analyse(&rec, &title, s.app.opts.sensitivity));
     s.app.set_report(report);
 }
@@ -324,7 +324,7 @@ fn hear(hwnd: HWND) {
     if finished {
         list_sessions();
         with(|s| {
-            if matches!(s.app.screen, Screen::Live | Screen::Report | Screen::Details) {
+            if matches!(s.app.screen, Screen::Live | Screen::Report | Screen::Details | Screen::Sessions) {
                 s.app.screen = Screen::Report;
                 s.app.menu = None;
             }

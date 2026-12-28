@@ -150,7 +150,7 @@ pub fn built_in(i: usize) -> Cfg {
     let base = Cfg {
         order: std::array::from_fn(|i| i as u8),
         on: bits(&[0, 1, 4, 5, 9, 12, GRAPH]),
-        font: Font::Dots,
+        font: Font::Plain,
         bold: false,
         outline: false,
         labels: true,
@@ -166,7 +166,7 @@ pub fn built_in(i: usize) -> Cfg {
         colours: THEMES[0].1,
     };
     match i {
-        0 => Cfg { on: (1 << READINGS) - 1, font: Font::Plain, size: 13, pad: 8, back: 70, cols: 3, ..base },
+        0 => Cfg { on: (1 << READINGS) - 1, size: 13, pad: 8, back: 70, cols: 3, ..base },
         2 => Cfg { on: bits(&[0, 1]), back: 45, seen: 90, cols: 2, ..base },
         3 => Cfg { on: 1, size: 26, pad: 16, back: 0, seen: 18, x: 100, labels: false, ..base },
         _ => base,
@@ -256,6 +256,26 @@ impl Session {
     }
 }
 
+/// One line in the list of reports.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub game: String,
+    /// The day and time it started, in words.
+    pub when: String,
+}
+
+impl Entry {
+    pub fn title(&self) -> String {
+        format!("{}, {}", self.game, self.when)
+    }
+}
+
+/// Looks in a row that must see steady drawing before a game counts as found. Together they
+/// take two seconds.
+pub const LOOKS: u8 = 4;
+/// Points in the live graph: one for each tenth of a second, for 30 seconds.
+pub const HISTORY: usize = 300;
+
 pub fn clock(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -275,9 +295,12 @@ pub struct Live {
     pub game: String,
     /// The game's file name, which settings use to recognise it.
     pub exe: String,
+    /// The game being attached to, before its figures are ready, and how many of the `LOOKS` are done.
+    pub attaching: String,
+    pub looks: u8,
     /// An app that draws like a game, but that the user marked as not a game.
     pub skipped: String,
-    /// Whether the game is the window being used.
+    /// Whether the game, or the one being attached to, is the window being used.
     pub front: bool,
     /// A running anti-cheat that is strict about overlays.
     pub guard: Option<&'static str>,
@@ -289,8 +312,8 @@ pub struct Live {
     pub values: [String; READINGS],
     /// Recent frame times from 0 to 1, for the overlay graph.
     pub graph: Vec<f32>,
-    /// The last 30 seconds as columns of up to 12 dots.
-    pub history: Vec<u8>,
+    /// The slowest frame in each tenth of a second, in milliseconds. Up to `HISTORY` of them.
+    pub history: Vec<f32>,
     pub rows: [[String; 3]; 5],
 }
 
@@ -304,6 +327,14 @@ pub mod sample {
             .enumerate()
             .map(|(i, title)| session(i, title))
             .collect()
+    }
+
+    /// A long list: many reports of one game, and a few of others.
+    #[cfg(test)]
+    pub fn entries() -> Vec<Entry> {
+        let games = ["Sample Game", "Second Game", "Sample Game", "A Game With A Rather Long Name", "Sample Game", "Third Game"];
+        let entry = |i: usize| Entry { game: games[i.min(40) % 6].into(), when: format!("{} Dec {}:14 pm", 28 - i / 2, i % 11 + 1) };
+        (0..40).map(entry).collect()
     }
 
     #[cfg(test)]
@@ -380,12 +411,15 @@ pub mod sample {
 
     pub fn live() -> Live {
         let text = |s: &str| s.to_string();
-        let mut history = vec![1; 60];
-        [7, 12, 15, 16, 28, 31, 33, 36, 39, 44, 49, 51, 52, 57].iter().for_each(|&i| history[i] = 2);
-        history[41] = 6;
+        let wave = |i: usize| 7.4 + (i as f32 / 23.0).sin() * 0.5 + (i * 37 % 11) as f32 * 0.14;
+        let mut history: Vec<f32> = (0..HISTORY).map(wave).collect();
+        [38, 77, 142, 166, 181, 247, 262].iter().for_each(|&i| history[i] = 11.5);
+        history[207] = 36.0;
         Live {
             game: "Sample Game".into(),
             exe: "sample.exe".into(),
+            attaching: String::new(),
+            looks: 0,
             skipped: String::new(),
             front: true,
             guard: None,
@@ -424,6 +458,7 @@ mod tests {
         let shown = |i| built_in(i).live().count();
         assert_eq!([shown(0), shown(1), shown(2), shown(3)], [19, 7, 2, 1]);
         assert_eq!((built_in(3).seen, built_in(3).labels, built_in(3).x), (18, false, 100));
+        assert!((0..4).all(|i| built_in(i).font == Font::Plain));
     }
 
     #[test]
