@@ -9,6 +9,7 @@ mod capture;
 mod font;
 mod fonts;
 mod model;
+mod name;
 mod overlay;
 mod paint;
 #[cfg(test)]

@@ -327,6 +327,8 @@ impl View<'_> {
         }
         if self.app.covered() {
             self.say(LEFT, y + 32.0, "Overlay hidden. Set the game to borderless.", ink.muted);
+        } else {
+            self.c.text_fit(S, LEFT, y + 32.0, WIDE, &live.origin, ink.muted);
         }
         let fps = &live.values[0];
         self.big(104.0, LEFT, y + 88.0, fps);
