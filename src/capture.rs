@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 //! Finds the game, measures it and records it, on its own thread. The window only gets told
 //! when there is something new, and capture never waits for it.
-use crate::analyse::{Spotter, size};
+use crate::analyse::{SHORTEST, Spotter, size};
 use crate::font;
+use crate::loading;
 use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
@@ -247,7 +248,7 @@ impl Lengths {
     }
 }
 
-/// Pauses longer than this are loading or a frozen window, not a frame.
+/// Pauses longer than this are a long load or a frozen window, not a frame.
 const BREAK: f64 = 5.0;
 /// Tenths of a second in the overlay's graph.
 const POINTS: usize = 40;
@@ -272,6 +273,13 @@ struct Play {
     slow_end: f64,
     /// Slowest frame in each tenth of a second, for the graphs.
     tenths: VecDeque<f32>,
+    /// Frames that may still turn out to be loading: when each ended, and its milliseconds.
+    /// They count towards the lows and the stutters once that is known.
+    held: VecDeque<(f64, f32)>,
+    log: loading::Log,
+    loading: bool,
+    /// The game was found a moment ago, and may still be starting up.
+    starting: bool,
 }
 
 /// Adds a frame to a row of time slots that each hold their slowest frame.
@@ -304,6 +312,10 @@ impl Play {
             stutters: 0,
             slow_end: f64::MIN,
             tenths: VecDeque::new(),
+            held: VecDeque::new(),
+            log: loading::Log::default(),
+            loading: false,
+            starting: true,
         }
     }
 
@@ -313,7 +325,7 @@ impl Play {
         // The frames around a switch are from both sides of it, so they are not counted either.
         let count = used && self.used;
         if used != self.used {
-            (self.used, self.last) = (used, None);
+            (self.used, self.last, self.loading) = (used, None, false);
         }
         let chain = pick_chain(all, pid, self.chain);
         if chain != self.chain {
@@ -330,6 +342,9 @@ impl Play {
             }
             self.last = Some(f.at);
             if time > BREAK {
+                if count {
+                    self.log.pause();
+                }
                 continue;
             }
             if count {
@@ -356,13 +371,47 @@ impl Play {
 
     /// Adds a frame to the figures of the whole game.
     fn count(&mut self, time: f64) {
-        let (before, ms) = (self.clock, time as f32 * 1000.0);
         self.clock += time;
-        self.lengths.add(ms);
-        if self.spotter.slow(ms) {
-            self.stutters += u32::from(before - self.slow_end > 0.25);
-            self.slow_end = self.clock;
+        self.log.frame(time);
+        self.held.push_back((self.clock, time as f32 * 1000.0));
+    }
+
+    /// Takes in what the sensors say, and counts the frames that are certainly not loading.
+    fn judge(&mut self, now: i64, r: &Reading, scan: Option<&Scan>) {
+        let at = (self.clock + self.waiting(now)) as f32;
+        let (game, busy) = scan.map_or((None, &[][..]), |s| (s.game.as_ref(), &s.busy[..]));
+        self.log.sign(loading::Sign::live(at, r, game, busy));
+        let found = self.log.recent(at);
+        self.loading = loading::touches(&found.list, at - 0.01, at);
+        // Until a game has shown how it plays, its start-up can look like slow play.
+        self.starting &= !self.log.settled();
+        if self.starting {
+            return;
         }
+        let sure = (self.clock - loading::HOLD).min(found.open.map_or(f64::MAX, f64::from));
+        while let Some(&(end, ms)) = self.held.front().filter(|h| h.0 <= sure) {
+            self.held.pop_front();
+            let from = end - f64::from(ms) / 1000.0;
+            if loading::touches(&found.list, from as f32, end as f32) {
+                continue;
+            }
+            self.lengths.add(ms);
+            if self.spotter.slow(ms) {
+                self.stutters += u32::from(from - self.slow_end > 0.25);
+                self.slow_end = end;
+            }
+        }
+    }
+
+    /// The 1% and 0.1% low. Shows the frames so far while none are certain yet.
+    fn lows(&self) -> [f32; 2] {
+        let low = |l: &Lengths| [l.low(0.01), l.low(0.001)];
+        if self.lengths.total > 0 {
+            return low(&self.lengths);
+        }
+        let mut early = Lengths { counts: vec![0; 2000], total: 0 };
+        self.held.iter().for_each(|h| early.add(h.1));
+        low(&early)
     }
 
     /// Seconds since the last frame.
@@ -376,11 +425,11 @@ impl Play {
         let frame = if stalled { 0.0 } else { sum / self.recent.len() as f32 };
         let fps = if frame > 0.0 { 1000.0 / frame } else { 0.0 };
         live.values[0] = format!("{fps:.0}");
-        live.values[1] = format!("{:.0}", self.lengths.low(0.01));
-        live.values[2] = format!("{:.0}", self.lengths.low(0.001));
+        [live.values[1], live.values[2]] = self.lows().map(|v| format!("{v:.0}"));
+        live.loading = self.loading;
         live.values[3] = format!("{frame:.1} ms");
         live.values[15] = self.stutters.to_string();
-        let top = self.spotter.normal().unwrap_or(16.7) * 4.0;
+        let top = self.spotter.normal().unwrap_or(if frame > 0.0 { frame } else { 16.7 }) * 4.0;
         let recent = self.tenths.iter().skip(self.tenths.len().saturating_sub(POINTS));
         live.graph = recent.map(|v| (v / top).min(1.0)).collect();
         live.history = self.tenths.iter().copied().collect();
@@ -419,12 +468,11 @@ fn describe(live: &mut Live, r: &Reading, game: Option<&Usage>, busiest: Option<
 /// A recording in progress, with its own clock because it can start in the middle of a game.
 struct Tape {
     writer: Writer,
+    /// Where it started on the clock of `Play`.
+    start: f64,
     clock: f64,
     flushed: f64,
 }
-
-/// Shorter games say too little to report on.
-const SHORTEST: f64 = 20.0;
 
 struct Game {
     pid: u32,
@@ -441,6 +489,16 @@ struct Game {
     exclusive: bool,
     tape: Option<Tape>,
     turn: u32,
+}
+
+impl Game {
+    /// Ends the recording, if there is one, and notes in it where the game was loading. By now
+    /// all of it can be judged with hindsight. Returns whether there is something to show.
+    fn close(&mut self) -> bool {
+        let Some(t) = self.tape.take() else { return false };
+        let loading = self.play.log.all(t.start as f32, (t.start + t.clock) as f32);
+        finish(t, &loading)
+    }
 }
 
 /// The app being watched before it counts as found.
@@ -652,13 +710,14 @@ impl<'a> Worker<'a> {
                 return;
             }
         }
+        if active {
+            g.play.judge(now, &g.reading, g.scan.as_ref());
+        }
         match orders.record {
-            Some(true) if g.tape.is_none() => g.tape = tape(&self.folder, &g.name),
-            Some(false) => {
-                if let Some(t) = g.tape.take() {
-                    self.finished |= finish(t);
-                }
+            Some(true) if g.tape.is_none() => {
+                g.tape = tape(&self.folder, &g.name).map(|t| Tape { start: g.play.clock, ..t });
             }
+            Some(false) => self.finished |= g.close(),
             _ => {}
         }
         let mut broken = false;
@@ -666,8 +725,8 @@ impl<'a> Worker<'a> {
             t.flushed = t.clock;
             broken = t.writer.flush().is_err();
         }
-        if broken && let Some(t) = g.tape.take() {
-            self.finished |= finish(t); // The disk is full. Keep what was saved.
+        if broken {
+            self.finished |= g.close(); // The disk is full. Keep what was saved.
         }
         if g.turn.is_multiple_of(2) {
             if active {
@@ -700,8 +759,8 @@ impl<'a> Worker<'a> {
     }
 
     fn end(&mut self) {
-        if let Some(t) = self.game.take().and_then(|g| g.tape) {
-            self.finished |= finish(t);
+        if let Some(mut g) = self.game.take() {
+            self.finished |= g.close();
         }
     }
 }
@@ -714,15 +773,21 @@ fn tape(folder: &Path, name: &str) -> Option<Tape> {
         start += 1;
         w
     })?;
-    Some(Tape { writer, clock: 0.0, flushed: 0.0 })
+    Some(Tape { writer, start: 0.0, clock: 0.0, flushed: 0.0 })
 }
 
-/// Returns whether there is a recording worth showing.
-fn finish(mut t: Tape) -> bool {
-    if t.clock < SHORTEST {
+/// A recording longer than this is always kept, in case it was taken for loading by mistake.
+const KEEP: f32 = 120.0;
+
+/// Returns whether there is a recording worth showing. A game that was closed while it was still
+/// loading is as little worth a report as one that ran for a few seconds.
+fn finish(mut t: Tape, loading: &[(f32, f32)]) -> bool {
+    let all = t.clock as f32;
+    if all < KEEP && all - loading::length(loading) < SHORTEST {
         t.writer.discard();
         return false;
     }
+    t.writer.encoder.loading(loading);
     // When this fails the earlier parts are still on disk.
     let _ = t.writer.flush();
     true
@@ -798,7 +863,7 @@ mod tests {
         assert!(got.iter().all(|&m| m < 7000), "nor is a long load");
         let end = p.last.unwrap();
         p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, true, |m| got.push(m));
-        assert_eq!((got.last(), p.stutters), (Some(&100_000), 1));
+        assert_eq!(got.last(), Some(&100_000));
 
         let mut live = Live::default();
         p.fill(&mut live, end + FREQ / 10);
@@ -806,7 +871,6 @@ mod tests {
         assert!((125.0..=140.0).contains(&fps), "{fps}");
         assert_eq!((live.history.last(), live.graph.len()), (Some(&100.0), POINTS));
         assert!((110..=HISTORY).contains(&live.history.len()), "{}", live.history.len());
-        assert_eq!(live.rows[4][1..], ["1", "last at 0:12"]);
         p.fill(&mut live, end + FREQ * 4);
         assert_eq!(live.values[0], "0", "a frozen game shows no frames");
     }
@@ -834,9 +898,68 @@ mod tests {
         assert!((19.0..=21.0).contains(&fps(&p)), "the overlay still shows the rate: {}", fps(&p));
         // The first look after coming back still holds slow frames from before.
         assert_eq!(go(&mut p, 500_000, true), before);
-        assert_eq!((p.stutters, p.clock, p.lengths.total), (0, clock, before));
+        assert_eq!((p.held.len(), p.clock), (before, clock));
         assert!(go(&mut p, 69_444, true) > before, "and then it counts again");
-        assert_eq!(p.stutters, 0);
+        assert!(p.held.iter().all(|h| h.1 < 7.0), "none of the slow ones can become a stutter");
+    }
+
+    #[test]
+    fn a_slow_frame_counts_once_it_is_certainly_play() {
+        let (mut p, mut live, mut at) = (Play::new(FREQ, 1), Live::default(), 0);
+        let mut quarter = |p: &mut Play, first: i64| {
+            p.frames(&run(7, 5, at + first, 69_444, 36), 7, true, |_| ());
+            at = p.last.unwrap() + 69_444 - first.min(0);
+            p.judge(p.last.unwrap(), &record::tests::reading(), None);
+        };
+        (0..40).for_each(|_| quarter(&mut p, 0));
+        for i in 1..=12 {
+            quarter(&mut p, if i == 1 { FREQ / 10 } else { 0 });
+            assert_eq!(p.stutters, u32::from(i > 8), "{i} quarters of a second after it");
+        }
+        p.fill(&mut live, p.last.unwrap());
+        assert_eq!((&live.rows[4][1..], live.loading), (&["1".to_string(), "last at 0:10".to_string()][..], false));
+    }
+
+    /// Plays the made-up games of `loading` as the capture thread would see them.
+    #[test]
+    fn live_play_agrees_with_the_report_and_takes_nothing_back() {
+        for g in [30.0, 60.0, 144.0].into_iter().flat_map(loading::tests::games) {
+            let made = g.make();
+            let mut frames = vec![Present { pid: 7, chain: 5, at: 0 }];
+            for &f in &made.rec.frames {
+                frames.push(Present { pid: 7, chain: 5, at: frames.last().unwrap().at + i64::from(f) * 10 });
+            }
+            let (mut p, mut live, mut shown, mut said) = (Play::new(FREQ, 1), Live::default(), 0, 0);
+            let mut scan = Scan { busy: vec![], game: None, guard: None };
+            let mut looks = made.rec.looks.iter();
+            for (i, ((at, r), own)) in made.rec.samples.iter().zip(&made.own).enumerate() {
+                let now = (f64::from(*at) * FREQ as f64) as i64;
+                let n = frames.partition_point(|f| f.at <= now);
+                p.frames(&frames.drain(..n).collect::<Vec<_>>(), 7, true, |_| ());
+                // Programs are only looked at every second time.
+                if i % 2 == 1 {
+                    let busy = looks.next().unwrap().apps.iter().map(|a| Usage { cpu: a.cpu, io: a.io, ..own.clone() });
+                    scan = Scan { busy: busy.collect(), game: Some(own.clone()), guard: None };
+                }
+                p.judge(now, r, Some(&scan));
+                p.fill(&mut live, now);
+                assert!(p.stutters >= shown);
+                shown = p.stutters;
+                said += u32::from(live.loading);
+            }
+            let list = p.log.all(0.0, g.seconds);
+            assert_eq!(g.hidden(&list), 0, "{} at {}: {list:?}", g.name, g.fps);
+            assert_eq!(!list.is_empty(), g.loads(), "{} at {}", g.name, g.fps);
+            // There is no usual play to compare a start-up with until it is over. Its stutters still wait.
+            assert!(said > 0 || !g.loads() || g.name.contains("start-up"), "{} at {}", g.name, g.fps);
+            assert!(said == 0 || g.loads(), "{} at {}", g.name, g.fps);
+            let report = crate::analyse::analyse(&record::Recording { loading: Some(list), ..made.rec }, "", 1);
+            assert_eq!(shown as usize, report.stutters.len(), "{} at {}", g.name, g.fps);
+            let [low, _] = p.lows();
+            // `Lengths` counts no frame as longer than 200 ms, so only shorter stutters give the same low.
+            let short = report.stutters.iter().all(|s| s.ms < 200);
+            assert!(!short || (low - report.low as f32).abs() <= 2.0, "{} at {}: {low} {}", g.name, g.fps, report.low);
+        }
     }
 
     #[test]
@@ -863,11 +986,16 @@ mod tests {
     fn short_recordings_are_thrown_away() {
         let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-tape", std::process::id()));
         let _ = std::fs::remove_dir_all(&f);
-        assert!(!finish(tape(&f, "A").unwrap()));
+        assert!(!finish(tape(&f, "A").unwrap(), &[]));
+        let load = Tape { clock: 60.0, ..tape(&f, "A").unwrap() };
+        assert!(!finish(load, &[(0.0, 45.0)]), "closed while it was still loading");
+        let long = Tape { clock: 300.0, ..tape(&f, "A").unwrap() };
+        assert!(finish(long, &[(0.0, 290.0)]), "minutes of play are never thrown away");
+        std::fs::remove_dir_all(&f).unwrap();
         assert_eq!(record::list(&f, 9).len(), 0);
         let mut long = [tape(&f, "B").unwrap(), tape(&f, "C").unwrap()];
         long.iter_mut().for_each(|t| t.clock = 60.0);
-        assert!(long.into_iter().all(finish));
+        assert!(long.into_iter().all(|t| finish(t, &[(5.0, 15.0)])));
         assert_eq!(record::list(&f, 9).len(), 2, "two in the same second are both kept");
         std::fs::remove_dir_all(&f).unwrap();
     }
