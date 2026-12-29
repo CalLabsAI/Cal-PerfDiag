@@ -20,7 +20,7 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex, atomic::Ordering::*},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::*}},
     time::{Duration, Instant},
 };
 use windows_sys::{
@@ -77,6 +77,8 @@ pub enum Reason {
     Api(&'static str),
     /// Windows' error code for opening the game or loading the DLL.
     Windows(u32),
+    /// The game's folder holds too much to look through for an anti-cheat.
+    Large,
     /// The DLL could not be written or checked.
     File,
     /// The game answered that it did not load the DLL.
@@ -95,6 +97,7 @@ impl Reason {
             Reason::Api(name) => format!("This game draws with {name}, which is not supported."),
             Reason::Windows(5) => "Windows does not let PerfDiag open this game.".into(),
             Reason::Windows(e) => format!("Windows refused it with error {e}."),
+            Reason::Large => "Its folder is too large to check for an anti-cheat.".into(),
             Reason::File => "Its file could not be saved, or was changed by something.".into(),
             Reason::NotLoaded => "The game did not load it.".into(),
             Reason::Silent => "It was loaded, but found no frames to draw on.".into(),
@@ -196,25 +199,31 @@ fn root(exe: &Path) -> &Path {
     up.filter(|p| !is_shelf(p)).unwrap_or(folder)
 }
 
-/// Looks for an anti-cheat in the game's folder, the nearest folders first. Stops after a while in huge games.
-fn in_folder(top: &Path) -> Option<&'static str> {
+/// Looks for an anti-cheat in the game's folder, the nearest folders first. In
+/// a folder with more than `most` things it gives up, which is an error and never "nothing found".
+fn in_folder(top: &Path, most: usize) -> Result<Option<&'static str>, Reason> {
     const DEEPEST: u8 = 5;
-    const MOST: usize = 30_000;
     let (mut left, mut seen) = (VecDeque::from([(top.to_path_buf(), 0)]), 0);
     while let Some((folder, depth)) = left.pop_front() {
         for item in fs::read_dir(folder).into_iter().flatten().flatten() {
             let found = guard(&item.file_name().to_string_lossy());
             seen += 1;
-            if found.is_some() || seen > MOST {
-                return found;
+            if found.is_some() {
+                return Ok(found);
+            }
+            if seen > most {
+                return Err(Reason::Large);
             }
             if depth < DEEPEST && item.file_type().is_ok_and(|t| t.is_dir()) {
                 left.push_back((item.path(), depth + 1));
             }
         }
     }
-    None
+    Ok(None)
 }
+
+/// How many files and folders a game may have. The largest have far fewer.
+const MOST: usize = 300_000;
 
 /// Looks through the programs that are running. Not being able to look is an error, and never "nothing found".
 fn in_programs() -> Result<Option<&'static str>, u32> {
@@ -285,6 +294,9 @@ fn in_modules(pid: u32) -> Result<bool, Inside> {
         let list = list.map_err(|e| Inside::Impossible(Reason::Windows(e)))?;
         let mut m = MODULEENTRY32W { dwSize: size_of::<MODULEENTRY32W>() as u32, ..std::mem::zeroed() };
         let (mut more, mut own) = (Module32FirstW(list.0, &mut m), false);
+        if more == 0 {
+            return Err(Inside::Impossible(Reason::Windows(error())));
+        }
         while more != 0 {
             let name = text(&m.szModule);
             if let Some(found) = guard(&name) {
@@ -321,7 +333,8 @@ fn check(pid: u32, exe: &str) -> Result<(), Inside> {
     let (game, path) = open(pid, exe, 0).map_err(Inside::Impossible)?;
     let unknown = |code| Inside::Impossible(Reason::Windows(code));
     let running = in_programs().map_err(unknown)?.or(in_services().map_err(unknown)?);
-    if let Some(name) = running.or_else(|| valve(&path)).or_else(|| in_folder(root(&path))) {
+    let known = running.or_else(|| valve(&path)).map_or_else(|| in_folder(root(&path), MOST), |name| Ok(Some(name)));
+    if let Some(name) = known.map_err(Inside::Impossible)? {
         return Err(Inside::Refused(name));
     }
     let (mut kind, mut own) = (0, 0);
@@ -405,8 +418,9 @@ fn load(game: &Owned, path: &Path) -> Result<(), Reason> {
     }
 }
 
-/// Everything from the last check to the loaded DLL.
-fn enter(pid: u32, exe: &str, home: &Path) -> Result<(), Inside> {
+/// Everything from the last check to the loaded DLL. `wanted` turns false when the user takes the
+/// permission back meanwhile.
+fn enter(pid: u32, exe: &str, home: &Path, wanted: &AtomicBool) -> Result<(), Inside> {
     // Again, because an anti-cheat may have started since the first time.
     check(pid, exe)?;
     if in_modules(pid)? {
@@ -415,6 +429,9 @@ fn enter(pid: u32, exe: &str, home: &Path) -> Result<(), Inside> {
     let rights = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE;
     let (path, _file) = unpack(home).map_err(|_| Inside::Impossible(Reason::File))?;
     let (game, _) = open(pid, exe, rights).map_err(Inside::Impossible)?;
+    if !wanted.load(SeqCst) {
+        return Err(Inside::Ready);
+    }
     load(&game, &path).map_err(Inside::Impossible)
 }
 
@@ -544,6 +561,8 @@ pub struct Hook {
     section: Option<Section>,
     /// What the thread that checks or loads found out.
     news: Arc<Mutex<Option<Inside>>>,
+    /// Whether the overlay is still wanted in this game, for the thread that loads it.
+    wanted: Arc<AtomicBool>,
     /// Whether loading was started, and whether the DLL is in.
     asked: bool,
     loaded: bool,
@@ -556,6 +575,7 @@ impl Hook {
     /// would show now. Returns whether the DLL shows it, so that the window is not needed.
     pub fn update(&mut self, app: &mut App, window: HWND, picture: Option<Picture>) -> bool {
         if !app.alone() {
+            self.wanted.store(false, SeqCst);
             if app.live.game.is_empty() {
                 self.stop();
                 app.inside = Inside::Checking;
@@ -577,6 +597,9 @@ impl Hook {
         if let Some(news) = self.news.lock().ok().and_then(|mut n| n.take()) {
             if news == Inside::Loading {
                 self.loaded = true;
+            } else if news == Inside::Ready {
+                // Nothing was loaded, so it can start from the beginning.
+                (self.asked, self.section) = (false, None);
             }
             app.inside = news;
         }
@@ -585,6 +608,7 @@ impl Hook {
             app.inside = Inside::Refused(name);
         }
         let refused = matches!(app.inside, Inside::Checking | Inside::Refused(_));
+        self.wanted.store(!refused && app.hooked(), SeqCst);
         if refused || !app.hooked() {
             if let Some(s) = &self.section {
                 s.put(None);
@@ -620,9 +644,10 @@ impl Hook {
         self.asked = true;
         app.inside = Inside::Loading;
         let exe = app.live.exe.clone();
+        let wanted = self.wanted.clone();
         self.think(move || {
             let Some(home) = home() else { return Inside::Impossible(Reason::File) };
-            enter(pid, &exe, &home).err().unwrap_or(Inside::Loading)
+            enter(pid, &exe, &home, &wanted).err().unwrap_or(Inside::Loading)
         });
     }
 
@@ -659,6 +684,7 @@ impl Hook {
 
     /// Lets go of the game. The DLL notices, and goes quiet.
     pub fn stop(&mut self) {
+        self.wanted.store(false, SeqCst);
         // A new `news`, so that a thread that is still busy with the old game is not heard.
         *self = Hook::default();
     }

@@ -75,9 +75,10 @@ fn scratch(name: &str) -> PathBuf {
 fn an_anti_cheat_beside_the_exes_folder_is_found() {
     let top = scratch("guard");
     fs::create_dir_all(top.join("Binaries/Win64")).unwrap();
-    assert_eq!(in_folder(&top), None);
+    assert_eq!(in_folder(&top, MOST), Ok(None));
+    assert_eq!(in_folder(&top, 1), Err(Reason::Large), "giving up is not the same as finding nothing");
     fs::create_dir_all(top.join("Engine/Extras/EasyAntiCheat")).unwrap();
-    assert_eq!(in_folder(&top), Some("Easy Anti-Cheat"));
+    assert_eq!(in_folder(&top, MOST), Ok(Some("Easy Anti-Cheat")));
     fs::remove_dir_all(&top).unwrap();
 }
 
@@ -273,7 +274,7 @@ fn play(options: &[&str]) {
     assert!(game.shows(1280 - 208, 8, 200, 100).is_err(), "nothing is there before");
     let section = Section::new(pid).unwrap();
     section.put(Some(&top_right));
-    assert_eq!(enter(pid, "fake_game.exe", &home), Ok(()));
+    assert_eq!(enter(pid, "fake_game.exe", &home, &AtomicBool::new(true)), Ok(()));
     let start = Instant::now();
     game.sees(&section, &top_right, 1280 - 208, 8);
     let first = start.elapsed();
@@ -318,7 +319,7 @@ fn play(options: &[&str]) {
     drop(section);
     // As after a restart of the app: new memory, and the DLL is in the game already.
     let section = Section::new(pid).unwrap();
-    assert_eq!(enter(pid, "fake_game.exe", &home), Ok(()));
+    assert_eq!(enter(pid, "fake_game.exe", &home, &AtomicBool::new(true)), Ok(()));
     game.sees(&section, &top_right, 1280 - 208, 8);
 
     writeln!(game.child.stdin.as_mut().unwrap(), "quit").unwrap();
@@ -357,6 +358,8 @@ fn a_click_brings_it_inside_a_game() {
     };
     assert_eq!(until(&mut app, Inside::Ready), (false, false), "nothing happens before the click");
     assert!(app.covered() && in_modules(game.child.id()) == Ok(false));
+    let taken_back = enter(game.child.id(), "fake_game.exe", &scratch("taken"), &AtomicBool::new(false));
+    assert_eq!((taken_back, in_modules(game.child.id())), (Err(Inside::Ready), Ok(false)));
 
     app.act(crate::app::Act::Hook);
     assert_eq!(until(&mut app, Inside::Drawing), (true, true), "the window is not needed any more");
@@ -388,7 +391,7 @@ fn direct3d_12_is_left_alone_inside_a_game() {
     let px = test_picture(64, 32);
     let picture = Picture { px: &px, w: 64, h: 32, alpha: 255, x: 0, y: 0, margin: 8 };
     section.put(Some(&picture));
-    assert_eq!(enter(pid, "fake_game.exe", &home), Ok(()));
+    assert_eq!(enter(pid, "fake_game.exe", &home, &AtomicBool::new(true)), Ok(()));
     let head = section.head();
     let start = Instant::now();
     while head.state.load(Relaxed) != shared::UNSUPPORTED {

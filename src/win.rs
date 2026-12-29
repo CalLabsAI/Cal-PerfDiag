@@ -1002,8 +1002,8 @@ pub mod testing {
             assert!(!hwnd.is_null());
             let shell = Shell {
                 saved: app.saved_text(), app, main: hwnd, over: ptr::null_mut(), grab: None, tracking: false, capture: None,
-                sessions: vec![], game: ptr::null_mut(), hook: Hook::default(),
-            claimed: false, taskbar: 0, remote: Remote::new(class),
+                sessions: vec![], game: ptr::null_mut(), hook: Hook::default(), claimed: false,
+                taskbar: 0, remote: Remote::new(class),
             };
             SHELL.with(|s| *s.borrow_mut() = Some(shell));
             settle();

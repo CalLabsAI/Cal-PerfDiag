@@ -213,7 +213,7 @@ pub struct Options {
     pub ignored: Vec<String>,
     /// Games where the overlay may show although a strict anti-cheat is running.
     pub allowed: Vec<String>,
-    /// Games that the overlay may be loaded into.
+    /// Games that the overlay may be loaded into, by their whole path: many games share a file name.
     pub hooked: Vec<String>,
 }
 
@@ -437,7 +437,7 @@ impl App {
 
     /// Whether the user allowed loading the overlay into this game.
     pub fn hooked(&self) -> bool {
-        self.opts.hooked.contains(&self.live.exe)
+        !self.live.path.is_empty() && self.opts.hooked.iter().any(|p| p.to_lowercase() == self.live.path.to_lowercase())
     }
 
     /// Whether the overlay belongs on screen right now. The game does not have to be in use, only
@@ -697,12 +697,12 @@ impl App {
                 self.wants.keys = true;
             }
             Act::Hook if self.hooked() => {
-                self.opts.hooked.retain(|e| *e != self.live.exe);
+                self.opts.hooked.retain(|p| p.to_lowercase() != self.live.path.to_lowercase());
                 self.wants.overlay = true;
             }
             // Only a check that found nothing makes this possible.
-            Act::Hook if self.inside == Inside::Ready && !self.live.exe.is_empty() => {
-                self.opts.hooked.push(self.live.exe.clone());
+            Act::Hook if self.inside == Inside::Ready && !self.live.path.is_empty() => {
+                self.opts.hooked.push(self.live.path.clone());
                 self.wants.overlay = true;
             }
             Act::Hook => {}

@@ -4,7 +4,8 @@
 //! Run it after a change to the look or the version: `.\build.ps1 test readme -- --ignored`
 use crate::app::{Act, App, HEIGHT, Options, Screen, WIDTH};
 use crate::font::{Face, width};
-use crate::model::{BUILT_IN, CORAL, Cfg, Family, Font, LIGHTS, Live, THEMES, built_in, sample};
+use crate::inject::Inside;
+use crate::model::{BUILT_IN, CORAL, Cfg, Family, Font, LIGHTS, THEMES, built_in, sample};
 use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
 use crate::view;
@@ -133,6 +134,25 @@ fn part(c: &mut Canvas, to: Rect, top: f32, set: impl Fn(&mut App)) {
     c.clip(None);
 }
 
+/// Three keys of a Stream Deck with the sample game's figures, as the plugin draws them.
+fn keys(c: &mut Canvas, r: Rect) {
+    c.round(r, 6.0, 0x1d1f20, 255);
+    let live = sample::live();
+    let size = 108.0;
+    let gap = (r.w - size * 3.0) / 4.0;
+    for (i, (label, value)) in [("FPS", &live.values[0]), ("GPU", &live.values[4]), ("GPU TEMP", &live.values[5])].into_iter().enumerate() {
+        let key = Rect::new(r.x + gap + i as f32 * (size + gap), r.y + (r.h - size) / 2.0, size, size);
+        c.round(key, 12.0, PANEL, 255);
+        c.frame(key, 12.0, 1.0, EDGE);
+        let mut middle = |em: f32, y: f32, s: &str, ink: u32| {
+            let x = key.x + (key.w - width(Face::Text, em, s)) / 2.0;
+            say(c, em, x, key.y + y, s, ink);
+        };
+        middle(14.0, 24.0, label, MUTED);
+        middle(40.0, 62.0, value, LIT);
+    }
+}
+
 /// What changed in this version, shown with the app's own screens.
 fn news() -> Canvas {
     const TALL: f32 = 204.0;
@@ -142,27 +162,19 @@ fn news() -> Canvas {
     let w = (WIDE - GAP) / 2.0;
     let place = |i: usize| Rect::new(LEFT + (i % 2) as f32 * (w + GAP), 94.0 + (i / 2) as f32 * ROW, w, TALL);
 
-    part(&mut c, place(0), 131.0, |a| a.act(Act::Go(Screen::Live)));
-    part(&mut c, place(1), 0.0, |a| {
-        a.live = Live { attaching: "Your Game".into(), looks: 3, front: true, ..Default::default() };
-        a.act(Act::Go(Screen::Live));
+    keys(&mut c, place(0));
+    part(&mut c, place(1), 64.0, |a| a.act(Act::Go(Screen::Live)));
+    part(&mut c, place(2), 134.0, |a| a.act(Act::Go(Screen::Report)));
+    part(&mut c, place(3), 226.0, |a| {
+        (a.live.exclusive, a.inside) = (true, Inside::Ready);
+        a.act(Act::Go(Screen::Whole));
     });
-    part(&mut c, place(2), 82.0, |a| {
-        a.set_entries(sample::entries());
-        a.act(Act::Go(Screen::Sessions));
-    });
-    // The switch in Settings, above the button on the Live tab.
-    let r = place(3);
-    let split = 124.0;
-    part(&mut c, Rect::new(r.x, r.y, r.w, split), 38.0, |a| a.act(Act::Go(Screen::Settings)));
-    part(&mut c, Rect::new(r.x, r.y + split, r.w, r.h - split), HEIGHT - 73.0, |a| a.act(Act::Go(Screen::Live)));
-    c.rule(r.x, r.y + split, r.w, 1.0, LINE);
 
     let cards = [
-        ("A graph you can read", "Live frame times are a line now, with ten points a second and a scale in milliseconds."),
-        ("See it attach", "The Live tab names the game it is attaching to and shows how far it is."),
-        ("Reports, folded by game", "A long list stays short. Open a game to see its five newest reports, then the older ones."),
-        ("Record your way", "Choose in Settings if games are recorded by default. The button is filled, so you can't miss it."),
+        ("On your Stream Deck", "Live figures on the keys, and keys for the overlay, the next preset, recording and the window."),
+        ("The game's real name", "It comes from Steam, Epic, GOG, Xbox or EA first, so a short file name becomes the full title."),
+        ("Loading is not a stutter", "Loading screens are found and left out of stutters, average FPS and lows."),
+        ("Exclusive fullscreen", "If you allow it for a game, the overlay is drawn inside it. Online games may ban you for that."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let r = place(i);
@@ -193,7 +205,7 @@ fn rust() -> Canvas {
     let facts = [
         ("100%", "of the app is Rust, even the renderer"),
         ("1", "library in the exe, windows-sys"),
-        ("748 KB", "for one portable exe"),
+        ("961 KB", "for one portable exe"),
         ("<7 MB", "of RAM while it records"),
         ("0.2%", "of the CPU while it records"),
     ];
@@ -212,7 +224,7 @@ fn does() -> Canvas {
         ("Finds the game", "In about two seconds, in a window, borderless or fullscreen."),
         ("Measures it", "FPS, 1% and 0.1% lows, CPU, RAM, disk, and GPU use, heat, clock, power and memory."),
         ("Explains each stutter", "A background app, full memory, slow storage, heat, or a CPU or GPU limit. It says so when the cause is unclear."),
-        ("Stays out of the way", "No installer, driver or account. Nothing is injected into the game. Close it, and it waits by the clock."),
+        ("Stays out of the way", "No installer, driver or account. Nothing is loaded into a game unless you allow it for that game."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let (x, y) = (LEFT + (i % 2) as f32 * (WIDE + 32.0) / 2.0, 108.0 + (i / 2) as f32 * 112.0);
@@ -302,7 +314,7 @@ fn usage() -> Canvas {
     head(&mut c, "Use it");
     let steps = [
         ("Open it", "Run Cal-PerfDiag.exe and allow admin rights, which reading frame times needs."),
-        ("Play", "Leave it running. The overlay shows over windowed and borderless games."),
+        ("Play", "Leave it running. The overlay shows over windowed and borderless games, even while you use another window."),
         ("Read the report", "Close the game to see where it stuttered, and why."),
     ];
     let w = WIDE / 3.0;

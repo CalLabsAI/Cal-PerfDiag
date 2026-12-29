@@ -760,6 +760,7 @@ impl<'a> Worker<'a> {
             game: g.name.name.clone(),
             origin: g.name.origin(&g.exe),
             exe: g.exe.clone(),
+            path: g.name.path.clone(),
             front,
             visible: g.visible,
             guard: g.scan.as_ref().and_then(|s| s.guard),

@@ -297,6 +297,8 @@ pub struct Live {
     pub game: String,
     /// The game's file name, which settings use to recognise it.
     pub exe: String,
+    /// The whole path of that file, or empty when Windows did not say.
+    pub path: String,
     /// The file and where the name came from, such as "cs2.exe, from Steam".
     pub origin: String,
     /// The game being attached to, before its figures are ready, and how many of the `LOOKS` are done.
@@ -427,6 +429,7 @@ pub mod sample {
         Live {
             game: "Sample Game".into(),
             exe: "sample.exe".into(),
+            path: r"C:\Games\Sample\sample.exe".into(),
             origin: "sample.exe, from Steam".into(),
             attaching: String::new(),
             looks: 0,

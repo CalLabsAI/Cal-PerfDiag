@@ -1197,10 +1197,13 @@ mod tests {
         app.inside = Inside::Ready;
         show(&mut app, HEIGHT);
         click(&mut app, Act::Hook);
-        assert!(app.hooked() && app.opts.hooked == ["sample.exe"]);
-        app.live.exe = "other.exe".into();
-        assert!(!app.hooked(), "allowing one game must not allow the next");
-        app.live.exe = "sample.exe".into();
+        assert!(app.hooked() && app.opts.hooked == [r"C:\Games\Sample\sample.exe"]);
+        app.live.path = r"D:\Online\sample.exe".into();
+        assert!(!app.hooked(), "allowing one game must not allow another with the same file name");
+        app.live.path.clear();
+        app.act(Act::Hook);
+        assert!(!app.hooked() && app.opts.hooked.len() == 1, "nor one that Windows gives no path for");
+        app.live.path = r"c:\games\sample\SAMPLE.exe".into();
         click(&mut app, Act::Hook);
         assert!(app.opts.hooked.is_empty(), "it can be taken back");
     }
@@ -1209,7 +1212,7 @@ mod tests {
     fn every_state_of_the_overlay_inside_a_game_fits() {
         let reasons = [
             Reason::NotBuilt, Reason::Bits32, Reason::Api("Direct3D 12"), Reason::Windows(5), Reason::Windows(1450), Reason::File,
-            Reason::NotLoaded, Reason::Silent, Reason::Drawing(0x887a_0005),
+            Reason::NotLoaded, Reason::Silent, Reason::Large, Reason::Drawing(0x887a_0005),
         ];
         for r in &reasons {
             assert!(font::width(Face::Text, S, &r.text()) <= WIDE, "{r:?}");
@@ -1219,7 +1222,7 @@ mod tests {
             for hooked in [false, true] {
                 let mut app = start();
                 (app.live.exclusive, app.inside) = (true, inside.clone());
-                app.opts.hooked = if hooked { vec!["sample.exe".into()] } else { vec![] };
+                app.opts.hooked = if hooked { vec![app.live.path.clone()] } else { vec![] };
                 for screen in [Screen::Live, Screen::Overlay, Screen::Whole] {
                     app.act(Act::Go(screen));
                     show(&mut app, HEIGHT);
@@ -1679,7 +1682,7 @@ mod tests {
             })),
             ("whole-inside", Box::new(|a| {
                 (a.live.exclusive, a.inside) = (true, Inside::Drawing);
-                a.opts.hooked = vec![a.live.exe.clone()];
+                a.opts.hooked = vec![a.live.path.clone()];
                 a.act(Act::Go(Whole));
             })),
             ("whole-impossible", Box::new(|a| {
