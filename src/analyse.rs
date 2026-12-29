@@ -39,12 +39,20 @@ impl Spotter {
         let place = |s: &[f32], v: f32| s.partition_point(|&o| o < v);
         if self.recent.len() < WINDOW {
             self.recent.push(ms);
+            self.sorted.insert(place(&self.sorted, ms), ms);
         } else {
             let old = std::mem::replace(&mut self.recent[self.next], ms);
             self.next = (self.next + 1) % WINDOW;
-            self.sorted.remove(place(&self.sorted, old));
+            // Only what lies between the old and the new value has to move.
+            let (from, to) = (place(&self.sorted, old), place(&self.sorted, ms));
+            if to > from {
+                self.sorted.copy_within(from + 1..to, from);
+                self.sorted[to - 1] = ms;
+            } else {
+                self.sorted.copy_within(to..from, to + 1);
+                self.sorted[to] = ms;
+            }
         }
-        self.sorted.insert(place(&self.sorted, ms), ms);
         slow
     }
 }
@@ -86,9 +94,14 @@ fn median(mut v: Vec<f32>) -> f32 {
 }
 
 /// Average frame rate over the slowest part of the frames, such as 0.01 for the "1% low".
-fn low(sorted: &[u32], part: f64) -> u32 {
-    let n = ((sorted.len() as f64 * part) as usize).max(1);
-    let total: u64 = sorted.iter().rev().take(n).map(|&f| u64::from(f)).sum();
+/// Changes their order, but only as far as needed to find that part.
+fn low(frames: &mut [u32], part: f64) -> u32 {
+    let n = ((frames.len() as f64 * part) as usize).max(1);
+    let from = frames.len().saturating_sub(n);
+    if from > 0 {
+        frames.select_nth_unstable(from);
+    }
+    let total: u64 = frames[from..].iter().map(|&f| u64::from(f)).sum();
     rate(n, total)
 }
 
@@ -108,8 +121,9 @@ struct Usual {
 struct Moment<'a> {
     samples: &'a [(f32, Reading)],
     looks: &'a [Look],
-    /// Median frame time around it, without the stutter.
-    frame: f32,
+    frames: &'a Frames<'a>,
+    /// The seconds whose frames show how fast the game ran around it.
+    span: (f32, f32),
 }
 
 struct Sign {
@@ -226,7 +240,7 @@ impl Moment<'_> {
             }
             Cause::Gpu => {
                 let gpu = self.max(|r| r.gpu);
-                (gpu >= 97.0 && self.frame >= usual.frame * 1.3).then_some(())?;
+                (gpu >= 97.0 && self.frames.around(self.span.0, self.span.1) >= usual.frame * 1.3).then_some(())?;
                 sign(
                     "The GPU was full and every frame got slower.".into(),
                     "Try lowering resolution or shadows.",
@@ -297,7 +311,8 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
         samples: between(&rec.samples, |s| s.0, from - 0.3, to + 0.5),
         // A look covers the second before it.
         looks: between(&rec.looks, |l| l.at, from, to + 1.1),
-        frame: frames.around(from - 1.0, to + 1.0),
+        frames: &frames,
+        span: (from - 1.0, to + 1.0),
     };
 
     // How often each sign also shows up while the game runs well.
@@ -358,15 +373,14 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
             frame_ms[i] = frame_ms[i - 1];
         }
     }
-    let mut sorted = play.clone();
-    sorted.sort_unstable();
+    let mut slowest = play.clone();
     Session {
         title: title.into(),
         seconds: total.round() as u32,
         loading: loading::length(&loading).round() as u32,
         average: rate(play.len(), play.iter().map(|&f| u64::from(f)).sum()),
-        low: low(&sorted, 0.01),
-        low01: low(&sorted, 0.001),
+        low: low(&mut slowest, 0.01),
+        low01: low(&mut slowest, 0.001),
         frame_ms,
         lanes: lanes(rec, total),
         stutters,
@@ -506,6 +520,31 @@ mod tests {
 
     fn strong(cause: Cause) -> (Cause, String) {
         (cause, "Strong".into())
+    }
+
+    #[test]
+    fn shortcuts_give_the_same_figures_as_sorting() {
+        let mut spotter = Spotter::new(1);
+        let mut seed = 7u32;
+        let mut all: Vec<u32> = vec![];
+        for _ in 0..2000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Few different values, so that many are equal.
+            all.push(4000 + (seed >> 16) % 40 * 250);
+            spotter.slow(*all.last().unwrap() as f32 / 1000.0);
+            let mut recent: Vec<f32> = all.iter().rev().take(WINDOW).map(|&f| f as f32 / 1000.0).collect();
+            recent.sort_by(f32::total_cmp);
+            assert_eq!(spotter.sorted, recent);
+        }
+        for count in [0, 1, 2, 99, 100, 101, 2000] {
+            let mut sorted = all[..count].to_vec();
+            sorted.sort_unstable();
+            for part in [0.01, 0.001] {
+                let n = ((count as f64 * part) as usize).max(1);
+                let total = sorted.iter().rev().take(n).map(|&f| u64::from(f)).sum();
+                assert_eq!(low(&mut all[..count].to_vec(), part), rate(n, total));
+            }
+        }
     }
 
     #[test]

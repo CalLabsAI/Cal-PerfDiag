@@ -205,7 +205,7 @@ fn rust() -> Canvas {
     let facts = [
         ("100%", "of the app is Rust, even the renderer"),
         ("1", "library in the exe, windows-sys"),
-        ("961 KB", "for one portable exe"),
+        ("962 KB", "for one portable exe"),
         ("<7 MB", "of RAM while it records"),
         ("0.2%", "of the CPU while it records"),
     ];
