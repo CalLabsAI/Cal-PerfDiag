@@ -327,6 +327,8 @@ impl View<'_> {
         }
         if self.app.covered() {
             self.say(LEFT, y + 32.0, "Overlay hidden. Set the game to borderless.", ink.muted);
+        } else if live.loading {
+            self.say(LEFT, y + 32.0, "Loading, so stutters are not counted.", ink.muted);
         }
         let fps = &live.values[0];
         self.big(104.0, LEFT, y + 88.0, fps);
@@ -423,9 +425,12 @@ impl View<'_> {
             self.put(act, r, stop);
         }
         self.c.text(Face::Text, 12.0, LEFT, y + 253.0, "0:00", ink.muted);
-        let hint = "Taller is slower";
-        let x = (WIDTH - font::width(Face::Text, 12.0, hint)) / 2.0;
-        self.c.text(Face::Text, 12.0, x, y + 253.0, hint, ink.muted);
+        let mut hint = "Taller is slower".to_string();
+        if s.loading > 0 {
+            hint = format!("Loading left out: {}", clock(s.loading));
+        }
+        let x = (WIDTH - font::width(Face::Text, 12.0, &hint)) / 2.0;
+        self.c.text(Face::Text, 12.0, x, y + 253.0, &hint, ink.muted);
         self.c.text_right(Face::Text, 12.0, RIGHT, y + 253.0, &clock(s.seconds), ink.muted);
 
         let mut row = y + 276.0;
@@ -1091,6 +1096,22 @@ mod tests {
     }
 
     #[test]
+    fn loading_is_mentioned_unless_the_overlay_needs_the_line() {
+        let mut app = start();
+        app.act(Act::Go(Screen::Live));
+        let mut draw = |loading, exclusive| {
+            (app.live.loading, app.live.exclusive) = (loading, exclusive);
+            show(&mut app, HEIGHT).px
+        };
+        assert!(draw(true, false) != draw(false, false));
+        assert!(draw(true, true) == draw(false, true), "a hidden overlay is the more important note");
+        app.act(Act::Go(Screen::Report));
+        let with = show(&mut app, HEIGHT).px;
+        app.report.as_mut().unwrap().loading = 0;
+        assert!(with != show(&mut app, HEIGHT).px);
+    }
+
+    #[test]
     fn the_shortcut_only_hides_an_overlay_that_is_on_screen() {
         let mut app = start();
         (app.opts.show, app.live.front, app.live.guard) = (true, false, None);
@@ -1483,6 +1504,10 @@ mod tests {
             })),
             ("live-exclusive", Box::new(|a| {
                 a.live.exclusive = true;
+                a.act(Act::Go(Live));
+            })),
+            ("live-loading", Box::new(|a| {
+                a.live.loading = true;
                 a.act(Act::Go(Live));
             })),
             ("live-skipped", Box::new(|a| {

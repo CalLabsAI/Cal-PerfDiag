@@ -227,6 +227,8 @@ pub struct Stutter {
 pub struct Session {
     pub title: String,
     pub seconds: u32,
+    /// Seconds of loading that the figures and the stutters leave out.
+    pub loading: u32,
     pub average: u32,
     pub low: u32,
     pub low01: u32,
@@ -395,6 +397,7 @@ pub mod sample {
         Session {
             title: title.into(),
             seconds: [2520, 1980, 3300][n],
+            loading: [72, 0, 0][n],
             average: [144, 138, 117][n],
             low: [97, 101, 84][n],
             low01: [41, 52, 47][n],

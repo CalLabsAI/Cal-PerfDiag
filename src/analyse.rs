@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Finds stutters in a recording and what lines up with them. Nothing here touches Windows,
 //! so every rule is tested with made-up games that have a known answer.
+use crate::loading;
 use crate::model::{CAUSES, Cause, SAMPLES, Session, Stutter};
 use crate::record::{App, Look, Recording};
 use crate::sensors::Reading;
@@ -12,6 +13,8 @@ pub const LIMITS: [(f32, f32); 3] = [(3.5, 16.0), (2.5, 8.0), (1.8, 5.0)];
 const WINDOW: usize = 101;
 /// Slow frames this close together, in seconds, are one stutter.
 const JOIN: f32 = 0.25;
+/// Seconds of play that say enough to report on.
+pub const SHORTEST: f32 = 20.0;
 
 /// Watches frame times go by and spots the ones that are far from the recent normal.
 pub struct Spotter {
@@ -54,7 +57,8 @@ struct Event {
     ms: f32,
 }
 
-fn events(rec: &Recording, sensitivity: u8) -> Vec<Event> {
+/// Loading frames are not even used to learn what is normal.
+fn events(rec: &Recording, loading: &[(f32, f32)], sensitivity: u8) -> Vec<Event> {
     let mut spotter = Spotter::new(sensitivity);
     let mut found: Vec<Event> = vec![];
     let mut at = 0f64;
@@ -62,7 +66,7 @@ fn events(rec: &Recording, sensitivity: u8) -> Vec<Event> {
         let ms = f as f32 / 1000.0;
         let from = at as f32;
         at += f64::from(f) / 1e6;
-        if spotter.slow(ms) {
+        if !loading::touches(loading, from, at as f32) && spotter.slow(ms) {
             match found.last_mut().filter(|e| from - e.to <= JOIN) {
                 Some(e) => (e.to, e.ms) = (at as f32, e.ms.max(ms)),
                 None => found.push(Event { from, to: at as f32, ms }),
@@ -260,7 +264,7 @@ impl Frames<'_> {
 }
 
 pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
-    let events = events(rec, sensitivity);
+    let mut loading = loading::of(rec);
     let mut at = 0f64;
     let ends: Vec<f32> = rec
         .frames
@@ -271,13 +275,24 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
         })
         .collect();
     let total = at as f32;
+    // With so little play left there is no usual to go by, so everything counts.
+    if total - loading::length(&loading) < SHORTEST {
+        loading.clear();
+    }
+    let loads = |from: f32, to: f32| loading::touches(&loading, from, to);
+    let events = events(rec, &loading, sensitivity);
     let frames = Frames { list: &rec.frames, ends };
+    let play: Vec<u32> = {
+        let own = |(&f, &end): (&u32, &f32)| (!loads(end - f as f32 / 1e6, end)).then_some(f);
+        rec.frames.iter().zip(&frames.ends).filter_map(own).collect()
+    };
 
     let near = |t: f32| {
         let i = events.partition_point(|e| e.to < t - 1.25);
         events.get(i).is_some_and(|e| e.from <= t + 1.25)
     };
-    let usual = usual(rec, &near);
+    let near = |t: f32| near(t) || loads(t - 0.25, t + 0.25);
+    let usual = usual(rec, &play, &near);
     let moment = |from: f32, to: f32| Moment {
         samples: between(&rec.samples, |s| s.0, from - 0.3, to + 0.5),
         // A look covers the second before it.
@@ -343,12 +358,13 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
             frame_ms[i] = frame_ms[i - 1];
         }
     }
-    let mut sorted = rec.frames.clone();
+    let mut sorted = play.clone();
     sorted.sort_unstable();
     Session {
         title: title.into(),
         seconds: total.round() as u32,
-        average: rate(rec.frames.len(), rec.frames.iter().map(|&f| u64::from(f)).sum()),
+        loading: loading::length(&loading).round() as u32,
+        average: rate(play.len(), play.iter().map(|&f| u64::from(f)).sum()),
         low: low(&sorted, 0.01),
         low01: low(&sorted, 0.001),
         frame_ms,
@@ -359,7 +375,8 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
     }
 }
 
-fn usual(rec: &Recording, near: &impl Fn(f32) -> bool) -> Usual {
+/// `play` is the frames without loading.
+fn usual(rec: &Recording, play: &[u32], near: &impl Fn(f32) -> bool) -> Usual {
     let mut calm: Vec<&Reading> = rec.samples.iter().filter(|s| !near(s.0)).map(|s| &s.1).collect();
     if calm.len() < 8 {
         calm = rec.samples.iter().map(|s| &s.1).collect();
@@ -400,7 +417,7 @@ fn usual(rec: &Recording, near: &impl Fn(f32) -> bool) -> Usual {
             (median(cpu), median(io))
         })
         .collect();
-    Usual { r, apps, frame: median(rec.frames.iter().map(|&f| f as f32 / 1000.0).collect()) }
+    Usual { r, apps, frame: median(play.iter().map(|&f| f as f32 / 1000.0).collect()) }
 }
 
 /// CPU, GPU, GPU temperature, video memory and RAM in `SAMPLES` even steps. Each step keeps
