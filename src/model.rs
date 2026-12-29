@@ -227,6 +227,8 @@ pub struct Stutter {
 pub struct Session {
     pub title: String,
     pub seconds: u32,
+    /// Seconds of loading that the figures and the stutters leave out.
+    pub loading: u32,
     pub average: u32,
     pub low: u32,
     pub low01: u32,
@@ -295,6 +297,8 @@ pub struct Live {
     pub game: String,
     /// The game's file name, which settings use to recognise it.
     pub exe: String,
+    /// The file and where the name came from, such as "cs2.exe, from Steam".
+    pub origin: String,
     /// The game being attached to, before its figures are ready, and how many of the `LOOKS` are done.
     pub attaching: String,
     pub looks: u8,
@@ -395,6 +399,7 @@ pub mod sample {
         Session {
             title: title.into(),
             seconds: [2520, 1980, 3300][n],
+            loading: [72, 0, 0][n],
             average: [144, 138, 117][n],
             low: [97, 101, 84][n],
             low01: [41, 52, 47][n],
@@ -422,6 +427,7 @@ pub mod sample {
         Live {
             game: "Sample Game".into(),
             exe: "sample.exe".into(),
+            origin: "sample.exe, from Steam".into(),
             attaching: String::new(),
             looks: 0,
             skipped: String::new(),

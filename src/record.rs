@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Recorded games on disk. Each file is a header and then small blocks that are only ever
 //! added, so a crash or power cut loses the last few seconds and nothing else.
+use crate::loading;
 use crate::sensors::{Reading, Usage};
 use std::{
     fs, io,
@@ -48,6 +49,9 @@ pub struct Recording {
     pub samples: Vec<(f32, Reading)>,
     pub names: Vec<String>,
     pub looks: Vec<Look>,
+    /// Stretches of loading in seconds of play, in order. `None` in recordings from before 0.2.0
+    /// and in those that were cut short, which do not say.
+    pub loading: Option<Vec<(f32, f32)>>,
 }
 
 /// Turns figures into bytes. Kept apart from the file so it can be tested alone.
@@ -113,6 +117,15 @@ impl Encoder {
             self.out.push(name);
             figures.iter().for_each(|v| self.out.extend(v.to_le_bytes()));
         }
+    }
+
+    /// Notes where the game was loading. Versions before 0.2.0 stop reading at a block they do not
+    /// know, so this comes once and last: they then show everything else, with the loading counted.
+    pub fn loading(&mut self, stretches: &[(f32, f32)]) {
+        self.close_frames();
+        self.out.push(b'P');
+        number(&mut self.out, stretches.len() as u32);
+        stretches.iter().flat_map(|s| [s.0, s.1]).for_each(|v| self.out.extend(v.to_le_bytes()));
     }
 }
 
@@ -198,6 +211,17 @@ impl Reader<'_> {
                     }
                 }
                 r.looks.push(Look { at, game_ram, apps });
+            }
+            b'P' => {
+                let mut list: Vec<(f32, f32)> = vec![];
+                for _ in 0..self.number()? {
+                    let (from, to) = (self.float()?, self.float()?);
+                    // Everything that reads this relies on the order, which damage can break.
+                    if from >= list.last().map_or(0.0, |l| l.1) && to > from && to.is_finite() {
+                        list.push((from, to));
+                    }
+                }
+                r.loading = Some(list);
             }
             _ => return None,
         }
@@ -292,11 +316,16 @@ pub fn export(rec: &Recording, folder: &Path) -> io::Result<()> {
     let clean: String = rec.game.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let name = |part: &str| folder.join(format!("{clean}-{}-{part}.csv", rec.start));
     let mut out = io::BufWriter::new(fs::File::create(name("frames"))?);
-    writeln!(out, "seconds,frame_ms")?;
+    // 1 while the game was loading, which the report leaves out.
+    writeln!(out, "seconds,frame_ms,loading")?;
+    let loading = loading::of(rec);
     let mut at = 0u64;
     for &f in &rec.frames {
+        let from = at as f64 / 1e6;
         at += u64::from(f);
-        writeln!(out, "{:.4},{:.3}", at as f64 / 1e6, f as f32 / 1e3)?;
+        let end = at as f64 / 1e6;
+        let loads = u8::from(loading::touches(&loading, from as f32, end as f32));
+        writeln!(out, "{end:.4},{:.3},{loads}", f as f32 / 1e3)?;
     }
     out.flush()?;
     let mut out = io::BufWriter::new(fs::File::create(name("readings"))?);
@@ -380,6 +409,27 @@ pub mod tests {
     }
 
     #[test]
+    fn loading_is_noted_after_everything_else() {
+        let mut e = full();
+        let before = e.out.len();
+        e.frame(7000);
+        e.loading(&[(0.0, 12.5), (60.0, 63.25)]);
+        let r = decode(&e.out).unwrap();
+        assert_eq!((r.frames.len(), r.loading), (1002, Some(vec![(0.0, 12.5), (60.0, 63.25)])));
+        // What 0.1.x reads: it stops at the first block it does not know, which is the last one here.
+        let known = e.out.len() - 2 - 4 * 4;
+        assert_eq!((e.out[known], known > before), (b'P', true));
+        let old = decode(&e.out[..known]).unwrap();
+        assert_eq!((old.frames.len(), old.looks.len(), old.loading), (1002, 2, None));
+        let mut none = full();
+        none.loading(&[]);
+        assert_eq!(decode(&none.out).unwrap().loading, Some(vec![]), "no loading is not the same as not knowing");
+        let mut odd = full();
+        odd.loading(&[(5.0, 4.0), (f32::NAN, 9.0), (6.0, f32::INFINITY), (7.0, 8.0), (7.5, 9.0), (-1.0, 20.0)]);
+        assert_eq!(decode(&odd.out).unwrap().loading, Some(vec![(7.0, 8.0)]));
+    }
+
+    #[test]
     fn a_recording_survives_a_round_trip() {
         let r = decode(&full().out).unwrap();
         assert_eq!((r.game.as_str(), r.start, r.frames.len()), ("Sample Gamé", 1_766_800_000, 1001));
@@ -391,12 +441,14 @@ pub mod tests {
 
     #[test]
     fn a_cut_or_damaged_file_never_breaks_the_app() {
-        let good = full().out;
+        let mut good = full();
+        good.loading(&[(0.5, 2.0), (3.0, 4.0)]);
+        let good = good.out;
         for cut in 0..good.len() {
             let _ = decode(&good[..cut]);
         }
         let mut seed = 1u32;
-        for _ in 0..3000 {
+        for turn in 0..3000 {
             let mut bad = good.clone();
             for _ in 0..4 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -405,6 +457,10 @@ pub mod tests {
             }
             if let Some(r) = decode(&bad) {
                 assert!(r.looks.iter().flat_map(|l| &l.apps).all(|a| (a.name as usize) < r.names.len()));
+                assert!(r.loading.iter().flatten().all(|l| l.0 < l.1) && r.loading.iter().all(|l| l.is_sorted()));
+                if turn % 100 == 0 {
+                    loading::of(&Recording { loading: None, ..r });
+                }
             }
         }
     }
@@ -429,6 +485,11 @@ pub mod tests {
         let table = fs::read_to_string(f.join("exports/Sample-Gamé-1766800000-readings.csv")).unwrap();
         let cells: Vec<usize> = table.lines().map(|l| l.split(',').count()).collect();
         assert_eq!(cells, [FIELDS + 1; 2]);
+        export(&Recording { loading: Some(vec![(1.0, 2.0)]), ..rec }, &f.join("exports")).unwrap();
+        let table = fs::read_to_string(f.join("exports/Sample-Gamé-1766800000-frames.csv")).unwrap();
+        let loads: Vec<_> = table.lines().map(|l| l.rsplit_once(',').unwrap().1).collect();
+        assert_eq!((loads[0], loads[1], loads[1000]), ("loading", "0", "0"));
+        assert!((130..150).contains(&loads.iter().filter(|l| **l == "1").count()));
         fs::remove_dir_all(&f).unwrap();
     }
 

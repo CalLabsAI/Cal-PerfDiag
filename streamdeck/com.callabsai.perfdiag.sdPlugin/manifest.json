@@ -1,0 +1,71 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.callabsai.perfdiag",
+  "Name": "PerfDiag",
+  "Description": "Shows live figures from Cal - PerfDiag on your keys, and controls its overlay, presets and recording. PerfDiag has to be running.",
+  "Author": "CalLabsAI",
+  "URL": "https://github.com/CalLabsAI/Cal-PerfDiag",
+  "Version": "0.2.0.0",
+  "Icon": "images/plugin",
+  "Category": "PerfDiag",
+  "CategoryIcon": "images/category",
+  "CodePath": "perfdiag-streamdeck.exe",
+  "CodePathWin": "perfdiag-streamdeck.exe",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.4" },
+  "OS": [{ "Platform": "windows", "MinimumVersion": "10" }],
+  "Actions": [
+    {
+      "UUID": "com.callabsai.perfdiag.reading",
+      "Name": "Live reading",
+      "Tooltip": "Shows one figure, such as FPS or GPU temperature",
+      "Icon": "images/reading",
+      "PropertyInspectorPath": "inspector/reading.html",
+      "Controllers": ["Keypad"],
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false,
+      "DisableCaching": true,
+      "States": [{ "Image": "images/reading-key", "ShowTitle": false }]
+    },
+    {
+      "UUID": "com.callabsai.perfdiag.overlay",
+      "Name": "Overlay",
+      "Tooltip": "Shows or hides the overlay",
+      "Icon": "images/overlay",
+      "Controllers": ["Keypad"],
+      "UserTitleEnabled": false,
+      "DisableCaching": true,
+      "States": [{ "Image": "images/overlay-key", "ShowTitle": false }]
+    },
+    {
+      "UUID": "com.callabsai.perfdiag.preset",
+      "Name": "Next preset",
+      "Tooltip": "Moves the overlay to the next preset",
+      "Icon": "images/preset",
+      "Controllers": ["Keypad"],
+      "UserTitleEnabled": false,
+      "DisableCaching": true,
+      "States": [{ "Image": "images/preset-key", "ShowTitle": false }]
+    },
+    {
+      "UUID": "com.callabsai.perfdiag.record",
+      "Name": "Record",
+      "Tooltip": "Starts or stops recording the game",
+      "Icon": "images/record",
+      "Controllers": ["Keypad"],
+      "UserTitleEnabled": false,
+      "DisableCaching": true,
+      "States": [{ "Image": "images/record-key", "ShowTitle": false }]
+    },
+    {
+      "UUID": "com.callabsai.perfdiag.open",
+      "Name": "Open PerfDiag",
+      "Tooltip": "Brings up the PerfDiag window",
+      "Icon": "images/open",
+      "Controllers": ["Keypad"],
+      "UserTitleEnabled": false,
+      "DisableCaching": true,
+      "States": [{ "Image": "images/open-key", "ShowTitle": false }]
+    }
+  ]
+}

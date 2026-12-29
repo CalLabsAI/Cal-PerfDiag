@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 //! Finds the game, measures it and records it, on its own thread. The window only gets told
 //! when there is something new, and capture never waits for it.
-use crate::analyse::{Spotter, size};
+use crate::analyse::{SHORTEST, Spotter, size};
 use crate::font;
+use crate::loading;
 use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
+use crate::name::{self, Name};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
 use crate::trace::{self, Present, Refused, Trace};
@@ -17,17 +19,30 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     UI::{Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
 };
 
 /// Posted to the main window when `Capture::news` has something.
 pub const NEWS: u32 = WM_APP + 1;
 
-/// Apps that draw steadily but are not games.
+/// Apps that draw steadily but are not games, without the spaces in their file names.
 const NOT_GAMES: &str = " applicationframehost brave chrome claude code devenv discord dwm epicgameslauncher explorer \
     firefox mmc mpc-be64 mpc-hc64 mpv msedge msedgewebview2 notepad obs64 opera photoshop potplayermini64 powershell \
     screenclippinghost searchhost shellexperiencehost slack spotify startmenuexperiencehost steam steamwebhelper \
-    systemsettings taskmgr teams vivaldi vlc windowsterminal wmplayer zen zoom ";
+    systemsettings taskmgr teams vivaldi vlc windowsterminal wmplayer zen zoom \
+    amazongames amazongamesui battle.net battle.netlauncher curseforge eabackgroundservice eadesktop ealauncher \
+    epicwebhelper galaxyclient galaxyclienthelper heroic itch launchbox bigbox leagueclient leagueclientux \
+    leagueclientuxrender minecraftlauncher modrinthapp multimc origin originwebhelperservice playnite.desktopapp \
+    playnite.fullscreenapp prismlauncher riotclient riotclientservices riotclientux riotclientuxrender \
+    rockstargameslauncher socialclubhelper ubisoftconnect uplaywebcore upc vortex xboxpcapp \
+    crashhandler crashpad_handler crashreportclient crashreporter crashsender unitycrashhandler32 unitycrashhandler64 \
+    lively lively.player.cefsharp livelywpf rainmeter wallpaper32 wallpaper64 wallpaperengine \
+    bandicam bdcam camtasia captura fraps gamebar medal nvidiaapp nvidiaoverlay nvidiashare obs32 overwolf \
+    overwolfbrowser radeonsoftware screentogif sharex streamlabsdesktop streamlabsobs xsplit.broadcaster xsplit.core \
+    kodi microsoft.media.player mpc-be mpc-hc mpvnet plex plexhtpc potplayer potplayer64 potplayermini smplayer stremio \
+    video.ui capframex cpuz_x32 cpuz_x64 frameview gpu-z hwinfo32 hwinfo64 hwmonitor msiafterburner rtss vrcompositor vrmonitor \
+    chromium iexplore librewolf thorium waterfox signal streamdeck telegram whatsapp ";
 
 /// What the user wants, sent from the window.
 #[derive(Clone, Default)]
@@ -120,6 +135,16 @@ fn front() -> Front {
     }
 }
 
+/// Whether a window is on screen: not minimised, hidden or on another desktop. Windows "cloaks"
+/// the windows of other desktops, and still calls them visible.
+pub fn in_view(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+        IsWindowVisible(window) != 0 && IsIconic(window) == 0 && cloaked == 0
+    }
+}
+
 /// Whether the program in front has the screen to itself. Despite its name, the answer also
 /// covers OpenGL games.
 fn exclusive() -> bool {
@@ -127,23 +152,13 @@ fn exclusive() -> bool {
     unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
 }
 
-/// The game's title if it reads well, and otherwise its file name.
-fn title(window: isize, exe: &str) -> String {
-    let mut raw = [0u16; 128];
+fn title(window: isize) -> String {
+    let mut raw = [0u16; 256];
     let n = unsafe { GetWindowTextW(window as HWND, raw.as_mut_ptr(), raw.len() as i32) };
-    pick_title(&String::from_utf16_lossy(&raw[..n.max(0) as usize]), exe)
+    String::from_utf16_lossy(&raw[..n.max(0) as usize])
 }
 
-fn pick_title(window: &str, exe: &str) -> String {
-    let clean: String = window.chars().filter(|c| !"™®©".contains(*c)).collect();
-    let clean = clean.trim();
-    let good = (2..=40).contains(&clean.chars().count())
-        && clean.chars().all(font::has)
-        && !clean.to_lowercase().contains("fps");
-    if good { clean.into() } else { stem(exe).into() }
-}
-
-fn stem(exe: &str) -> &str {
+pub fn stem(exe: &str) -> &str {
     if exe.to_lowercase().ends_with(".exe") { &exe[..exe.len() - 4] } else { exe }
 }
 
@@ -152,8 +167,23 @@ fn is_ignored(exe: &str, ignored: &[String]) -> bool {
 }
 
 fn is_game(exe: &str, ignored: &[String]) -> bool {
-    let name = stem(exe).to_lowercase();
+    let name = stem(exe).to_lowercase().replace(' ', "");
     !name.is_empty() && !NOT_GAMES.contains(&format!(" {name} ")) && !is_ignored(exe, ignored)
+}
+
+/// Whether the program in front is a game too. A browser that plays a video also draws steadily,
+/// and must not end the game. The answer is kept in `passed`, because finding a name takes time.
+fn another_game(passed: &mut (u32, usize), pid: u32, orders: &Orders) -> bool {
+    let now = (pid, orders.ignored.len());
+    if *passed == now {
+        return false;
+    }
+    let game = pid != std::process::id() && Programs::default().name(pid).is_some_and(|exe| is_game(&exe, &orders.ignored));
+    let game = game && !name::runs_from_windows(pid);
+    if !game {
+        *passed = now;
+    }
+    game
 }
 
 /// Which of a program's outputs to time. Stays with `now` while it is still in use, and only
@@ -222,7 +252,7 @@ impl Lengths {
     }
 }
 
-/// Pauses longer than this are loading or a frozen window, not a frame.
+/// Pauses longer than this are a long load or a frozen window, not a frame.
 const BREAK: f64 = 5.0;
 /// Tenths of a second in the overlay's graph.
 const POINTS: usize = 40;
@@ -236,6 +266,10 @@ struct Play {
     freq: f64,
     /// Seconds of play so far.
     clock: f64,
+    /// Seconds measured so far, which includes the time that other windows were in use.
+    seen: f64,
+    /// Whether the game was in use at the last look.
+    used: bool,
     recent: VecDeque<(f64, f32)>,
     lengths: Lengths,
     spotter: Spotter,
@@ -243,6 +277,13 @@ struct Play {
     slow_end: f64,
     /// Slowest frame in each tenth of a second, for the graphs.
     tenths: VecDeque<f32>,
+    /// Frames that may still turn out to be loading: when each ended, and its milliseconds.
+    /// They count towards the lows and the stutters once that is known.
+    held: VecDeque<(f64, f32)>,
+    log: loading::Log,
+    loading: bool,
+    /// The game was found a moment ago, and may still be starting up.
+    starting: bool,
 }
 
 /// Adds a frame to a row of time slots that each hold their slowest frame.
@@ -267,17 +308,29 @@ impl Play {
             last: None,
             freq: freq as f64,
             clock: 0.0,
+            seen: 0.0,
+            used: true,
             recent: VecDeque::new(),
             lengths: Lengths { counts: vec![0; 2000], total: 0 },
             spotter: Spotter::new(sensitivity),
             stutters: 0,
             slow_end: f64::MIN,
             tenths: VecDeque::new(),
+            held: VecDeque::new(),
+            log: loading::Log::default(),
+            loading: false,
+            starting: true,
         }
     }
 
-    /// Takes in new frames and passes each length in microseconds on to `each`.
-    fn frames(&mut self, all: &[Present], pid: u32, mut each: impl FnMut(u32)) {
+    /// Takes in new frames and passes each length in microseconds on to `each`. While another window
+    /// is in use the frames are only shown, not counted: many games slow down on purpose then.
+    fn frames(&mut self, all: &[Present], pid: u32, used: bool, mut each: impl FnMut(u32)) {
+        // The frames around a switch are from both sides of it, so they are not counted either.
+        let count = used && self.used;
+        if used != self.used {
+            (self.used, self.last, self.loading) = (used, None, false);
+        }
         let chain = pick_chain(all, pid, self.chain);
         if chain != self.chain {
             (self.chain, self.last) = (chain, None);
@@ -293,26 +346,76 @@ impl Play {
             }
             self.last = Some(f.at);
             if time > BREAK {
+                if count {
+                    self.log.pause();
+                }
                 continue;
             }
-            each((time * 1e6).round() as u32);
-            self.frame(time);
+            if count {
+                each((time * 1e6).round() as u32);
+                self.count(time);
+            }
+            self.show(time);
         }
-        while self.recent.front().is_some_and(|r| r.0 < self.clock - 1.0) {
+        if used && !count {
+            self.last = None; // So that the first counted frame starts after the switch.
+        }
+        while self.recent.front().is_some_and(|r| r.0 < self.seen - 1.0) {
             self.recent.pop_front();
         }
     }
 
-    fn frame(&mut self, time: f64) {
-        let (before, ms) = (self.clock, time as f32 * 1000.0);
+    /// Adds a frame to the figures and graphs of this moment.
+    fn show(&mut self, time: f64) {
+        let (before, ms) = (self.seen, time as f32 * 1000.0);
+        self.seen += time;
+        self.recent.push_back((self.seen, ms));
+        slot(&mut self.tenths, HISTORY, before, self.seen, 0.1, ms);
+    }
+
+    /// Adds a frame to the figures of the whole game.
+    fn count(&mut self, time: f64) {
         self.clock += time;
-        self.recent.push_back((self.clock, ms));
-        self.lengths.add(ms);
-        slot(&mut self.tenths, HISTORY, before, self.clock, 0.1, ms);
-        if self.spotter.slow(ms) {
-            self.stutters += u32::from(before - self.slow_end > 0.25);
-            self.slow_end = self.clock;
+        self.log.frame(time);
+        self.held.push_back((self.clock, time as f32 * 1000.0));
+    }
+
+    /// Takes in what the sensors say, and counts the frames that are certainly not loading.
+    fn judge(&mut self, now: i64, r: &Reading, scan: Option<&Scan>) {
+        let at = (self.clock + self.waiting(now)) as f32;
+        let (game, busy) = scan.map_or((None, &[][..]), |s| (s.game.as_ref(), &s.busy[..]));
+        self.log.sign(loading::Sign::live(at, r, game, busy));
+        let found = self.log.recent(at);
+        self.loading = loading::touches(&found.list, at - 0.01, at);
+        // Until a game has shown how it plays, its start-up can look like slow play.
+        self.starting &= !self.log.settled();
+        if self.starting {
+            return;
         }
+        let sure = (self.clock - loading::HOLD).min(found.open.map_or(f64::MAX, f64::from));
+        while let Some(&(end, ms)) = self.held.front().filter(|h| h.0 <= sure) {
+            self.held.pop_front();
+            let from = end - f64::from(ms) / 1000.0;
+            if loading::touches(&found.list, from as f32, end as f32) {
+                continue;
+            }
+            self.lengths.add(ms);
+            if self.spotter.slow(ms) {
+                self.stutters += u32::from(from - self.slow_end > 0.25);
+                self.slow_end = end;
+            }
+        }
+    }
+
+    /// The 1% and 0.1% low. Shows the frames so far while none are certain yet.
+    fn lows(&self) -> [f32; 2] {
+        let low = |l: &Lengths| [l.low(0.01), l.low(0.001)];
+        if self.lengths.total > 0 {
+            return low(&self.lengths);
+        }
+        let mut early = Lengths { counts: vec![0; 2000], total: 0 };
+        self.held.iter().for_each(|h| early.add(h.1));
+        low(&early)
     }
 
     /// Seconds since the last frame.
@@ -326,11 +429,11 @@ impl Play {
         let frame = if stalled { 0.0 } else { sum / self.recent.len() as f32 };
         let fps = if frame > 0.0 { 1000.0 / frame } else { 0.0 };
         live.values[0] = format!("{fps:.0}");
-        live.values[1] = format!("{:.0}", self.lengths.low(0.01));
-        live.values[2] = format!("{:.0}", self.lengths.low(0.001));
+        [live.values[1], live.values[2]] = self.lows().map(|v| format!("{v:.0}"));
+        live.loading = self.loading;
         live.values[3] = format!("{frame:.1} ms");
         live.values[15] = self.stutters.to_string();
-        let top = self.spotter.normal().unwrap_or(16.7) * 4.0;
+        let top = self.spotter.normal().unwrap_or(if frame > 0.0 { frame } else { 16.7 }) * 4.0;
         let recent = self.tenths.iter().skip(self.tenths.len().saturating_sub(POINTS));
         live.graph = recent.map(|v| (v / top).min(1.0)).collect();
         live.history = self.tenths.iter().copied().collect();
@@ -369,27 +472,37 @@ fn describe(live: &mut Live, r: &Reading, game: Option<&Usage>, busiest: Option<
 /// A recording in progress, with its own clock because it can start in the middle of a game.
 struct Tape {
     writer: Writer,
+    /// Where it started on the clock of `Play`.
+    start: f64,
     clock: f64,
     flushed: f64,
 }
-
-/// Shorter games say too little to report on.
-const SHORTEST: f64 = 20.0;
 
 struct Game {
     pid: u32,
     window: isize,
     exe: String,
-    name: String,
+    name: Name,
     play: Play,
     sensors: Sensors,
     programs: Programs,
     reading: Reading,
     scan: Option<Scan>,
+    visible: bool,
     /// As it was while the game was last in front, because switching away ends it.
     exclusive: bool,
     tape: Option<Tape>,
     turn: u32,
+}
+
+impl Game {
+    /// Ends the recording, if there is one, and notes in it where the game was loading. By now
+    /// all of it can be judged with hindsight. Returns whether there is something to show.
+    fn close(&mut self) -> bool {
+        let Some(t) = self.tape.take() else { return false };
+        let loading = self.play.log.all(t.start as f32, (t.start + t.clock) as f32);
+        finish(t, &loading)
+    }
 }
 
 /// The app being watched before it counts as found.
@@ -397,7 +510,9 @@ struct Found {
     pid: u32,
     window: isize,
     exe: String,
-    name: String,
+    /// The window title that the name was made with.
+    title: String,
+    name: Name,
 }
 
 struct Worker<'a> {
@@ -492,7 +607,7 @@ impl<'a> Worker<'a> {
         self.told = now;
         let mut live = Live::default();
         match (now, &self.found) {
-            (Some((looks, front)), Some(f)) => (live.attaching, live.looks, live.front) = (f.name.clone(), looks, front),
+            (Some((looks, front)), Some(f)) => (live.attaching, live.looks, live.front) = (f.name.name.clone(), looks, front),
             _ => self.found = None,
         }
         self.tell(live);
@@ -522,34 +637,46 @@ impl<'a> Worker<'a> {
                 }
                 return;
             }
+            let title = title(front.window);
+            let name = name::resolve(front.pid, &title, &exe);
+            if name::in_windows(&name.path) {
+                self.passed = now;
+                return self.attaching(None);
+            }
             self.passed = (0, 0);
             self.skipped.clear();
             self.told = None;
-            self.found = Some(Found { pid: front.pid, window: front.window, name: title(front.window, &exe), exe });
+            self.found = Some(Found { pid: front.pid, window: front.window, title, name, exe });
         }
         self.attaching(Some((self.finder.good, true)));
         if !ready {
             return;
         }
-        let Some(Found { exe, .. }) = self.found.take() else { return };
+        let Some(Found { exe, title: before, mut name, .. }) = self.found.take() else { return };
+        // Many games open with a different title. A launcher's name does not depend on it.
+        let title = if name.sure() { before.clone() } else { title(front.window) };
+        if title != before {
+            name = name::resolve(front.pid, &title, &exe);
+        }
         self.told = None;
         let mut sensors = Sensors::new();
         let mut game = Game {
             pid: front.pid,
             window: front.window,
-            name: title(front.window, &exe),
+            name,
             exe,
             play: Play::new(self.freq, orders.sensitivity),
             reading: sensors.read(),
             sensors,
             programs: Programs::default(),
             scan: None,
+            visible: true,
             exclusive: false,
             tape: None,
             turn: 0,
         };
         if orders.auto {
-            game.tape = tape(&self.folder, &game.name);
+            game.tape = tape(&self.folder, &game.name.name);
         }
         self.finder = Finder::default();
         self.game = Some(game);
@@ -562,8 +689,11 @@ impl<'a> Worker<'a> {
         g.turn += 1;
         if active {
             g.window = front.window;
+        }
+        g.visible = in_view(g.window as HWND);
+        if active || g.visible {
             let Game { play, tape, .. } = g;
-            play.frames(frames, g.pid, |micros| {
+            play.frames(frames, g.pid, active, |micros| {
                 if let Some(t) = tape {
                     t.clock += f64::from(micros) / 1e6;
                     t.writer.encoder.frame(micros);
@@ -571,7 +701,7 @@ impl<'a> Worker<'a> {
             });
             g.reading = g.sensors.read();
         } else {
-            g.play.last = None; // Time in other windows is left out.
+            g.play.last = None; // Nothing is measured while the game is out of view.
         }
         let at = |t: &Tape| (t.clock + g.play.waiting(now)) as f32;
         if let Some(t) = g.tape.as_mut().filter(|_| active) {
@@ -586,7 +716,7 @@ impl<'a> Worker<'a> {
             }
             g.scan = Some(scan);
             // A different game may have been started while this one is still open.
-            let other = !active && self.finder.look(frames, front, 0.25);
+            let other = !active && self.finder.look(frames, front, 0.25) && another_game(&mut self.passed, front.pid, orders);
             let ignored = !is_game(&g.exe, &orders.ignored);
             if closed || other || ignored {
                 if ignored {
@@ -597,13 +727,14 @@ impl<'a> Worker<'a> {
                 return;
             }
         }
+        if active {
+            g.play.judge(now, &g.reading, g.scan.as_ref());
+        }
         match orders.record {
-            Some(true) if g.tape.is_none() => g.tape = tape(&self.folder, &g.name),
-            Some(false) => {
-                if let Some(t) = g.tape.take() {
-                    self.finished |= finish(t);
-                }
+            Some(true) if g.tape.is_none() => {
+                g.tape = tape(&self.folder, &g.name.name).map(|t| Tape { start: g.play.clock, ..t });
             }
+            Some(false) => self.finished |= g.close(),
             _ => {}
         }
         let mut broken = false;
@@ -611,8 +742,8 @@ impl<'a> Worker<'a> {
             t.flushed = t.clock;
             broken = t.writer.flush().is_err();
         }
-        if broken && let Some(t) = g.tape.take() {
-            self.finished |= finish(t); // The disk is full. Keep what was saved.
+        if broken {
+            self.finished |= g.close(); // The disk is full. Keep what was saved.
         }
         if g.turn.is_multiple_of(2) {
             if active {
@@ -626,9 +757,11 @@ impl<'a> Worker<'a> {
     fn live(&self, front: bool, now: i64) -> Live {
         let Some(g) = &self.game else { return Live::default() };
         let mut live = Live {
-            game: g.name.clone(),
+            game: g.name.name.clone(),
+            origin: g.name.origin(&g.exe),
             exe: g.exe.clone(),
             front,
+            visible: g.visible,
             guard: g.scan.as_ref().and_then(|s| s.guard),
             exclusive: g.exclusive,
             recording: g.tape.is_some(),
@@ -644,8 +777,8 @@ impl<'a> Worker<'a> {
     }
 
     fn end(&mut self) {
-        if let Some(t) = self.game.take().and_then(|g| g.tape) {
-            self.finished |= finish(t);
+        if let Some(mut g) = self.game.take() {
+            self.finished |= g.close();
         }
     }
 }
@@ -658,15 +791,21 @@ fn tape(folder: &Path, name: &str) -> Option<Tape> {
         start += 1;
         w
     })?;
-    Some(Tape { writer, clock: 0.0, flushed: 0.0 })
+    Some(Tape { writer, start: 0.0, clock: 0.0, flushed: 0.0 })
 }
 
-/// Returns whether there is a recording worth showing.
-fn finish(mut t: Tape) -> bool {
-    if t.clock < SHORTEST {
+/// A recording longer than this is always kept, in case it was taken for loading by mistake.
+const KEEP: f32 = 120.0;
+
+/// Returns whether there is a recording worth showing. A game that was closed while it was still
+/// loading is as little worth a report as one that ran for a few seconds.
+fn finish(mut t: Tape, loading: &[(f32, f32)]) -> bool {
+    let all = t.clock as f32;
+    if all < KEEP && all - loading::length(loading) < SHORTEST {
         t.writer.discard();
         return false;
     }
+    t.writer.encoder.loading(loading);
     // When this fails the earlier parts are still on disk.
     let _ = t.writer.flush();
     true
@@ -696,20 +835,12 @@ mod tests {
     #[test]
     fn known_apps_and_ignored_apps_are_not_games() {
         let ignored = ["My App.exe".to_string()];
-        for name in ["chrome.exe", "Discord.exe", "EXPLORER.EXE", "my app.exe", "", ".exe"] {
+        for name in ["chrome.exe", "Discord.exe", "EXPLORER.EXE", "my app.exe", "", ".exe", "EADesktop.exe", "Riot Client.exe", "wallpaper64.exe"] {
             assert!(!is_game(name, &ignored), "{name}");
         }
-        for name in ["eldenring.exe", "cod.exe", "Game", "chromehounds.exe"] {
+        for name in ["eldenring.exe", "cod.exe", "Game", "chromehounds.exe", "client.exe", "Launcher.exe"] {
             assert!(is_game(name, &ignored), "{name}");
         }
-    }
-
-    #[test]
-    fn titles_are_readable() {
-        assert_eq!(pick_title("ELDEN RING™", "eldenring.exe"), "ELDEN RING");
-        assert_eq!(pick_title("原神", "GenshinImpact.exe"), "GenshinImpact");
-        assert_eq!(pick_title("My Game | 144 FPS", "mygame.exe"), "mygame");
-        assert_eq!(pick_title("", "Game.EXE"), "Game");
     }
 
     #[test]
@@ -732,17 +863,17 @@ mod tests {
         let mut got = vec![];
         let second = |from: i64| run(7, 5, from, 69_444, 144);
         for s in 0..10 {
-            p.frames(&second(s * 144 * 69_444), 7, |m| got.push(m));
+            p.frames(&second(s * 144 * 69_444), 7, true, |m| got.push(m));
         }
         assert_eq!((got.len(), got[0]), (1439, 6944));
         p.last = None;
-        p.frames(&second(FREQ * 600), 7, |m| got.push(m));
+        p.frames(&second(FREQ * 600), 7, true, |m| got.push(m));
         assert!(got.iter().all(|&m| m < 7000), "time in another window is not a slow frame");
-        p.frames(&second(FREQ * 700), 7, |m| got.push(m));
+        p.frames(&second(FREQ * 700), 7, true, |m| got.push(m));
         assert!(got.iter().all(|&m| m < 7000), "nor is a long load");
         let end = p.last.unwrap();
-        p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, |m| got.push(m));
-        assert_eq!((got.last(), p.stutters), (Some(&100_000), 1));
+        p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, true, |m| got.push(m));
+        assert_eq!(got.last(), Some(&100_000));
 
         let mut live = Live::default();
         p.fill(&mut live, end + FREQ / 10);
@@ -750,9 +881,95 @@ mod tests {
         assert!((125.0..=140.0).contains(&fps), "{fps}");
         assert_eq!((live.history.last(), live.graph.len()), (Some(&100.0), POINTS));
         assert!((110..=HISTORY).contains(&live.history.len()), "{}", live.history.len());
-        assert_eq!(live.rows[4][1..], ["1", "last at 0:12"]);
         p.fill(&mut live, end + FREQ * 4);
         assert_eq!(live.values[0], "0", "a frozen game shows no frames");
+    }
+
+    #[test]
+    fn time_in_other_windows_is_shown_but_never_counted() {
+        let mut p = Play::new(FREQ, 1);
+        let (mut got, mut at) = (0, 0);
+        let mut go = |p: &mut Play, step: i64, used: bool| {
+            // A quarter of a second.
+            let count = FREQ / 4 / step;
+            p.frames(&run(7, 5, at, step, count), 7, used, |_| got += 1);
+            at += count * step;
+            got
+        };
+        let fps = |p: &Play| {
+            let mut live = Live::default();
+            p.fill(&mut live, p.last.unwrap_or_default());
+            live.values[0].parse::<f32>().unwrap()
+        };
+        (0..20).for_each(|_| _ = go(&mut p, 69_444, true));
+        let (before, clock) = (go(&mut p, 69_444, true), p.clock);
+        // Many games drop to a low rate when another window is in use.
+        (0..20).for_each(|_| _ = go(&mut p, 500_000, false));
+        assert!((19.0..=21.0).contains(&fps(&p)), "the overlay still shows the rate: {}", fps(&p));
+        // The first look after coming back still holds slow frames from before.
+        assert_eq!(go(&mut p, 500_000, true), before);
+        assert_eq!((p.held.len(), p.clock), (before, clock));
+        assert!(go(&mut p, 69_444, true) > before, "and then it counts again");
+        assert!(p.held.iter().all(|h| h.1 < 7.0), "none of the slow ones can become a stutter");
+    }
+
+    #[test]
+    fn a_slow_frame_counts_once_it_is_certainly_play() {
+        let (mut p, mut live, mut at) = (Play::new(FREQ, 1), Live::default(), 0);
+        let mut quarter = |p: &mut Play, first: i64| {
+            p.frames(&run(7, 5, at + first, 69_444, 36), 7, true, |_| ());
+            at = p.last.unwrap() + 69_444 - first.min(0);
+            p.judge(p.last.unwrap(), &record::tests::reading(), None);
+        };
+        (0..40).for_each(|_| quarter(&mut p, 0));
+        for i in 1..=12 {
+            quarter(&mut p, if i == 1 { FREQ / 10 } else { 0 });
+            assert_eq!(p.stutters, u32::from(i > 8), "{i} quarters of a second after it");
+        }
+        p.fill(&mut live, p.last.unwrap());
+        assert_eq!((&live.rows[4][1..], live.loading), (&["1".to_string(), "last at 0:10".to_string()][..], false));
+    }
+
+    /// Plays the made-up games of `loading` as the capture thread would see them.
+    #[test]
+    fn live_play_agrees_with_the_report_and_takes_nothing_back() {
+        for g in [30.0, 60.0, 144.0].into_iter().flat_map(loading::tests::games) {
+            let made = g.make();
+            let mut frames = vec![Present { pid: 7, chain: 5, at: 0 }];
+            for &f in &made.rec.frames {
+                frames.push(Present { pid: 7, chain: 5, at: frames.last().unwrap().at + i64::from(f) * 10 });
+            }
+            let (mut p, mut live, mut shown, mut said) = (Play::new(FREQ, 1), Live::default(), 0, 0);
+            let mut scan = Scan { busy: vec![], game: None, guard: None };
+            let mut looks = made.rec.looks.iter();
+            for (i, ((at, r), own)) in made.rec.samples.iter().zip(&made.own).enumerate() {
+                let now = (f64::from(*at) * FREQ as f64) as i64;
+                let n = frames.partition_point(|f| f.at <= now);
+                p.frames(&frames.drain(..n).collect::<Vec<_>>(), 7, true, |_| ());
+                // Programs are only looked at every second time.
+                if i % 2 == 1 {
+                    let busy = looks.next().unwrap().apps.iter().map(|a| Usage { cpu: a.cpu, io: a.io, ..own.clone() });
+                    scan = Scan { busy: busy.collect(), game: Some(own.clone()), guard: None };
+                }
+                p.judge(now, r, Some(&scan));
+                p.fill(&mut live, now);
+                assert!(p.stutters >= shown);
+                shown = p.stutters;
+                said += u32::from(live.loading);
+            }
+            let list = p.log.all(0.0, g.seconds);
+            assert_eq!(g.hidden(&list), 0, "{} at {}: {list:?}", g.name, g.fps);
+            assert_eq!(!list.is_empty(), g.loads(), "{} at {}", g.name, g.fps);
+            // There is no usual play to compare a start-up with until it is over. Its stutters still wait.
+            assert!(said > 0 || !g.loads() || g.name.contains("start-up"), "{} at {}", g.name, g.fps);
+            assert!(said == 0 || g.loads(), "{} at {}", g.name, g.fps);
+            let report = crate::analyse::analyse(&record::Recording { loading: Some(list), ..made.rec }, "", 1);
+            assert_eq!(shown as usize, report.stutters.len(), "{} at {}", g.name, g.fps);
+            let [low, _] = p.lows();
+            // `Lengths` counts no frame as longer than 200 ms, so only shorter stutters give the same low.
+            let short = report.stutters.iter().all(|s| s.ms < 200);
+            assert!(!short || (low - report.low as f32).abs() <= 2.0, "{} at {}: {low} {}", g.name, g.fps, report.low);
+        }
     }
 
     #[test]
@@ -779,11 +996,16 @@ mod tests {
     fn short_recordings_are_thrown_away() {
         let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-tape", std::process::id()));
         let _ = std::fs::remove_dir_all(&f);
-        assert!(!finish(tape(&f, "A").unwrap()));
+        assert!(!finish(tape(&f, "A").unwrap(), &[]));
+        let load = Tape { clock: 60.0, ..tape(&f, "A").unwrap() };
+        assert!(!finish(load, &[(0.0, 45.0)]), "closed while it was still loading");
+        let long = Tape { clock: 300.0, ..tape(&f, "A").unwrap() };
+        assert!(finish(long, &[(0.0, 290.0)]), "minutes of play are never thrown away");
+        std::fs::remove_dir_all(&f).unwrap();
         assert_eq!(record::list(&f, 9).len(), 0);
         let mut long = [tape(&f, "B").unwrap(), tape(&f, "C").unwrap()];
         long.iter_mut().for_each(|t| t.clock = 60.0);
-        assert!(long.into_iter().all(finish));
+        assert!(long.into_iter().all(|t| finish(t, &[(5.0, 15.0)])));
         assert_eq!(record::list(&f, 9).len(), 2, "two in the same second are both kept");
         std::fs::remove_dir_all(&f).unwrap();
     }

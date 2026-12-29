@@ -336,6 +336,10 @@ impl View<'_> {
             };
             let x = self.word(Act::Go(Screen::Whole), LEFT, y + 32.0, note, ink.muted);
             self.arrow(x + 12.0, y + 32.0, false, ink.muted);
+        } else if live.loading {
+            self.say(LEFT, y + 32.0, "Loading, so stutters are not counted.", ink.muted);
+        } else {
+            self.c.text_fit(S, LEFT, y + 32.0, WIDE, &live.origin, ink.muted);
         }
         let fps = &live.values[0];
         self.big(104.0, LEFT, y + 88.0, fps);
@@ -432,9 +436,12 @@ impl View<'_> {
             self.put(act, r, stop);
         }
         self.c.text(Face::Text, 12.0, LEFT, y + 253.0, "0:00", ink.muted);
-        let hint = "Taller is slower";
-        let x = (WIDTH - font::width(Face::Text, 12.0, hint)) / 2.0;
-        self.c.text(Face::Text, 12.0, x, y + 253.0, hint, ink.muted);
+        let mut hint = "Taller is slower".to_string();
+        if s.loading > 0 {
+            hint = format!("Loading left out: {}", clock(s.loading));
+        }
+        let x = (WIDTH - font::width(Face::Text, 12.0, &hint)) / 2.0;
+        self.c.text(Face::Text, 12.0, x, y + 253.0, &hint, ink.muted);
         self.c.text_right(Face::Text, 12.0, RIGHT, y + 253.0, &clock(s.seconds), ink.muted);
 
         let mut row = y + 276.0;
@@ -1223,12 +1230,28 @@ mod tests {
     }
 
     #[test]
+    fn loading_is_mentioned_unless_the_overlay_needs_the_line() {
+        let mut app = start();
+        app.act(Act::Go(Screen::Live));
+        let mut draw = |loading, exclusive| {
+            (app.live.loading, app.live.exclusive) = (loading, exclusive);
+            show(&mut app, HEIGHT).px
+        };
+        assert!(draw(true, false) != draw(false, false));
+        assert!(draw(true, true) == draw(false, true), "a hidden overlay is the more important note");
+        app.act(Act::Go(Screen::Report));
+        let with = show(&mut app, HEIGHT).px;
+        app.report.as_mut().unwrap().loading = 0;
+        assert!(with != show(&mut app, HEIGHT).px);
+    }
+
+    #[test]
     fn the_shortcut_only_hides_an_overlay_that_is_on_screen() {
         let mut app = start();
-        (app.opts.show, app.live.front, app.live.guard) = (true, false, None);
+        (app.opts.show, app.live.visible, app.live.guard) = (true, false, None);
         app.show_key();
         assert!(app.opts.show, "nothing was on screen, so nothing may be switched off");
-        app.live.front = true;
+        app.live.visible = true;
         assert!(app.overlay_on());
         app.show_key();
         assert!(!app.opts.show);
@@ -1250,9 +1273,17 @@ mod tests {
         assert!(app.overlay_on() && app.opts.allowed == ["sample.exe"]);
         app.live.exe = "other.exe".into();
         assert!(!app.overlay_on(), "allowing one game must not allow the next");
-        app.live.guard = None;
+    }
+
+    #[test]
+    fn the_overlay_stays_while_the_game_can_be_seen() {
+        let mut app = start();
+        assert!(app.overlay_on() && app.overlay_keys());
         app.live.front = false;
-        assert!(!app.overlay_on());
+        assert!(app.overlay_on(), "clicking another window must not hide it");
+        assert!(!app.overlay_keys(), "the other program gets its shortcuts back");
+        app.live.visible = false;
+        assert!(!app.overlay_on(), "a minimised game has no overlay");
     }
 
     #[test]
@@ -1615,6 +1646,10 @@ mod tests {
             })),
             ("live-exclusive", Box::new(|a| {
                 (a.live.exclusive, a.inside) = (true, Inside::Ready);
+                a.act(Act::Go(Live));
+            })),
+            ("live-loading", Box::new(|a| {
+                a.live.loading = true;
                 a.act(Act::Go(Live));
             })),
             ("live-skipped", Box::new(|a| {
