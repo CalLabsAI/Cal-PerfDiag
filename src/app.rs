@@ -417,9 +417,16 @@ impl App {
         self.opts.show && self.live.exclusive && !self.live.game.is_empty() && self.blocked().is_none()
     }
 
-    /// Whether the overlay belongs on screen right now.
+    /// Whether the overlay belongs on screen right now. The game does not have to be in use, only
+    /// in view.
     pub fn overlay_on(&self) -> bool {
-        self.opts.show && !self.live.game.is_empty() && self.live.front && self.blocked().is_none()
+        self.opts.show && !self.live.game.is_empty() && self.live.visible && self.blocked().is_none()
+    }
+
+    /// Whether the overlay's own shortcuts are useful. While another program is in use they are left
+    /// to that program, even if the overlay can still be seen.
+    pub fn overlay_keys(&self) -> bool {
+        self.overlay_on() && self.live.front
     }
 
     /// The shortcut that shows or hides the overlay. It never switches off an overlay that is not

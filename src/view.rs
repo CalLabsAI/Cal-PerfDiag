@@ -1093,10 +1093,10 @@ mod tests {
     #[test]
     fn the_shortcut_only_hides_an_overlay_that_is_on_screen() {
         let mut app = start();
-        (app.opts.show, app.live.front, app.live.guard) = (true, false, None);
+        (app.opts.show, app.live.visible, app.live.guard) = (true, false, None);
         app.show_key();
         assert!(app.opts.show, "nothing was on screen, so nothing may be switched off");
-        app.live.front = true;
+        app.live.visible = true;
         assert!(app.overlay_on());
         app.show_key();
         assert!(!app.opts.show);
@@ -1118,9 +1118,17 @@ mod tests {
         assert!(app.overlay_on() && app.opts.allowed == ["sample.exe"]);
         app.live.exe = "other.exe".into();
         assert!(!app.overlay_on(), "allowing one game must not allow the next");
-        app.live.guard = None;
+    }
+
+    #[test]
+    fn the_overlay_stays_while_the_game_can_be_seen() {
+        let mut app = start();
+        assert!(app.overlay_on() && app.overlay_keys());
         app.live.front = false;
-        assert!(!app.overlay_on());
+        assert!(app.overlay_on(), "clicking another window must not hide it");
+        assert!(!app.overlay_keys(), "the other program gets its shortcuts back");
+        app.live.visible = false;
+        assert!(!app.overlay_on(), "a minimised game has no overlay");
     }
 
     #[test]

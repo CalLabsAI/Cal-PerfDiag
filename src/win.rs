@@ -7,7 +7,7 @@
 use crate::app::{Act, App, HEIGHT, Key, Screen, Shortcut, WIDTH};
 use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
-use crate::capture::{Capture, NEWS, Orders};
+use crate::capture::{Capture, NEWS, Orders, in_view};
 use crate::record::{self, Entry};
 use crate::{analyse, model, store, view};
 use std::{cell::RefCell, mem, ptr};
@@ -17,6 +17,7 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*},
         System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
         UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
@@ -179,6 +180,10 @@ pub fn run() {
             }
         });
         ShowWindow(hwnd, SW_SHOWNORMAL);
+        // Windows reports these to this thread. Nothing is loaded into other programs.
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND] {
+            SetWinEventHook(event, event, ptr::null_mut(), Some(on_switch), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
         with(|s| s.capture = Some(Capture::start(sessions_folder(), orders(&s.app), hwnd)));
 
         let mut msg: MSG = mem::zeroed();
@@ -257,7 +262,7 @@ fn dress(hwnd: HWND) {
 }
 
 fn register_keys(hwnd: HWND) {
-    let Some((keys, shown)) = with(|s| (s.app.opts.keys, s.app.overlay_on())) else { return };
+    let Some((keys, shown)) = with(|s| (s.app.opts.keys, s.app.overlay_keys())) else { return };
     let taken = std::array::from_fn(|i| unsafe {
         UnregisterHotKey(hwnd, i as i32);
         // A claimed shortcut stops working in other programs, so only claim what is useful now.
@@ -319,7 +324,7 @@ fn hear(hwnd: HWND) {
         // Only screens that show live figures have to be drawn again.
         s.app.wants.draw |= matches!(s.app.screen.tab(), Screen::Live | Screen::Overlay);
         s.app.wants.overlay = true;
-        s.claimed != s.app.overlay_on()
+        s.claimed != s.app.overlay_keys()
     });
     if finished {
         list_sessions();
@@ -487,6 +492,61 @@ fn paint(hwnd: HWND) {
     }
 }
 
+/// Another window came to the front, or one was minimised or brought back. The overlay follows at
+/// once, because the next news from capture can be half a second away.
+unsafe extern "system" fn on_switch(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let moved = with(|s| {
+        let known = !s.game.is_null() && !s.app.live.game.is_empty();
+        // The overlay itself never matters, and moving it must not bring this back here.
+        if !known || window == s.over {
+            return false;
+        }
+        s.app.live.visible = in_view(s.game);
+        true
+    });
+    if moved == Some(true) {
+        update_overlay();
+    }
+}
+
+/// Whether the game is the window in use. Store games have a window that belongs to Windows, so
+/// comparing programs is not enough.
+fn in_use(game: HWND) -> bool {
+    let owner = |window: HWND| {
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut id) };
+        id
+    };
+    let front = unsafe { GetForegroundWindow() };
+    !front.is_null() && (front == game || owner(front) == owner(game))
+}
+
+/// Puts the overlay over everything while the game is in use. Otherwise it goes just above the game,
+/// so a window that covers the game covers the overlay too.
+fn stack(over: HWND, game: HWND, top: bool) {
+    let on_top = |window: HWND| unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
+    let put = |after: HWND| unsafe {
+        SetWindowPos(over, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    };
+    if top || on_top(game) {
+        if !on_top(over) {
+            put(HWND_TOPMOST);
+        }
+        return;
+    }
+    let above = unsafe { GetWindow(game, GW_HWNDPREV) };
+    if above == over && !on_top(over) {
+        return;
+    }
+    if on_top(over) || above.is_null() || on_top(above) {
+        put(HWND_NOTOPMOST); // Above every ordinary window, which is right if the game is the first.
+    }
+    let above = unsafe { GetWindow(game, GW_HWNDPREV) };
+    if above != over && !above.is_null() && !on_top(above) {
+        put(above);
+    }
+}
+
 /// Creates, redraws, moves or removes the overlay window to match the settings.
 fn update_overlay() {
     let Some((main, over, game)) = with(|s| (s.main, s.over, s.game)) else { return };
@@ -516,19 +576,23 @@ fn update_overlay() {
             }
             return;
         };
-        let mut look = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let mut look = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if !unlocked {
             look |= WS_EX_TRANSPARENT; // Clicks go to the game.
         }
         let hwnd = if over.is_null() {
             let new = CreateWindowExW(
-                look, OVER, w!("Cal - PerfDiag overlay"), WS_POPUP, 0, 0, 1, 1,
+                look | WS_EX_TOPMOST, OVER, w!("Cal - PerfDiag overlay"), WS_POPUP, 0, 0, 1, 1,
                 ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null(),
             );
             with(|s| s.over = new);
             new
         } else {
-            SetWindowLongPtrW(over, GWL_EXSTYLE, look as isize);
+            let old = GetWindowLongPtrW(over, GWL_EXSTYLE) as u32;
+            // Only `stack` decides about being on top.
+            if old & !WS_EX_TOPMOST != look {
+                SetWindowLongPtrW(over, GWL_EXSTYLE, (look | old & WS_EX_TOPMOST) as isize);
+            }
             over
         };
         let r = stage(game, main);
@@ -554,6 +618,7 @@ fn update_overlay() {
             DeleteObject(picture);
         }
         DeleteDC(dc);
+        stack(hwnd, game, unlocked || game.is_null() || in_use(game));
         if IsWindowVisible(hwnd) == 0 {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -885,6 +950,69 @@ mod tests {
         assert_eq!(room(rect(-300, 700, 980, 1420)), [0, 700, 980, 1080], "partly off screen");
         assert_eq!(room(rect(0, 0, 0, 0)), [0, 0, 1920, 1080], "a window that has just gone");
         assert_eq!(room(rect(2000, 0, 3000, 900)), [0, 0, 1920, 1080], "not on this screen");
+    }
+
+    /// An empty window far off screen, so nobody sees the tests.
+    fn window(top: bool) -> HWND {
+        let look = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if top { WS_EX_TOPMOST } else { 0 };
+        let none = ptr::null_mut();
+        let new = unsafe { CreateWindowExW(look, w!("Static"), w!(""), WS_POPUP, -9000, -9000, 50, 50, none, none, none, ptr::null()) };
+        assert!(!new.is_null());
+        new
+    }
+
+    /// Of these windows, the first in Windows' own order from top to bottom.
+    fn order(of: &[HWND]) -> Vec<usize> {
+        let (mut found, mut at) = (vec![], unsafe { GetTopWindow(ptr::null_mut()) });
+        while !at.is_null() {
+            found.extend(of.iter().position(|w| *w == at));
+            at = unsafe { GetWindow(at, GW_HWNDNEXT) };
+        }
+        found
+    }
+
+    #[test]
+    fn a_window_that_covers_the_game_covers_the_overlay_too() {
+        let (game, other, over) = (window(false), window(false), window(true));
+        let all = [over, other, game];
+        // A program in the background may not use HWND_TOP, so this goes by way of the topmost ones.
+        let raise = |w: HWND| unsafe {
+            for to in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                SetWindowPos(w, to, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        };
+        raise(game);
+        raise(other);
+        stack(over, game, true);
+        assert_eq!(order(&all), [0, 1, 2], "over everything while playing");
+        for _ in 0..3 {
+            stack(over, game, false);
+            assert_eq!(order(&all), [1, 0, 2], "between the game and the window over it");
+        }
+        raise(game);
+        stack(over, game, false);
+        assert_eq!(order(&all), [0, 2, 1], "the game is over the other window again");
+        stack(over, game, true);
+        raise(other);
+        assert_eq!(order(&all), [0, 1, 2]);
+        unsafe { SetWindowPos(game, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        stack(over, game, false);
+        assert_eq!(order(&all), [0, 2, 1], "a game that is always on top keeps its overlay");
+        all.into_iter().for_each(|w| _ = unsafe { DestroyWindow(w) });
+    }
+
+    #[test]
+    fn a_minimised_or_closed_game_is_out_of_view() {
+        let game = window(false);
+        assert!(!in_view(game), "hidden");
+        unsafe { ShowWindow(game, SW_SHOWNOACTIVATE) };
+        assert!(in_view(game));
+        unsafe { ShowWindow(game, SW_SHOWMINNOACTIVE) };
+        assert!(!in_view(game), "minimised");
+        unsafe { ShowWindow(game, SW_SHOWNOACTIVATE) };
+        assert!(in_view(game), "and brought back");
+        unsafe { DestroyWindow(game) };
+        assert!(!in_view(game) && !in_view(ptr::null_mut()));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     UI::{Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
 };
 
@@ -120,6 +121,16 @@ fn front() -> Front {
     }
 }
 
+/// Whether a window is on screen: not minimised, hidden or on another desktop. Windows "cloaks"
+/// the windows of other desktops, and still calls them visible.
+pub fn in_view(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+        IsWindowVisible(window) != 0 && IsIconic(window) == 0 && cloaked == 0
+    }
+}
+
 /// Whether the program in front has the screen to itself. Despite its name, the answer also
 /// covers OpenGL games.
 fn exclusive() -> bool {
@@ -154,6 +165,20 @@ fn is_ignored(exe: &str, ignored: &[String]) -> bool {
 fn is_game(exe: &str, ignored: &[String]) -> bool {
     let name = stem(exe).to_lowercase();
     !name.is_empty() && !NOT_GAMES.contains(&format!(" {name} ")) && !is_ignored(exe, ignored)
+}
+
+/// Whether the program in front is a game too. A browser that plays a video also draws steadily,
+/// and must not end the game. The answer is kept in `passed`, because finding a name takes time.
+fn another_game(passed: &mut (u32, usize), pid: u32, orders: &Orders) -> bool {
+    let now = (pid, orders.ignored.len());
+    if *passed == now {
+        return false;
+    }
+    let game = pid != std::process::id() && Programs::default().name(pid).is_some_and(|exe| is_game(&exe, &orders.ignored));
+    if !game {
+        *passed = now;
+    }
+    game
 }
 
 /// Which of a program's outputs to time. Stays with `now` while it is still in use, and only
@@ -236,6 +261,10 @@ struct Play {
     freq: f64,
     /// Seconds of play so far.
     clock: f64,
+    /// Seconds measured so far, which includes the time that other windows were in use.
+    seen: f64,
+    /// Whether the game was in use at the last look.
+    used: bool,
     recent: VecDeque<(f64, f32)>,
     lengths: Lengths,
     spotter: Spotter,
@@ -267,6 +296,8 @@ impl Play {
             last: None,
             freq: freq as f64,
             clock: 0.0,
+            seen: 0.0,
+            used: true,
             recent: VecDeque::new(),
             lengths: Lengths { counts: vec![0; 2000], total: 0 },
             spotter: Spotter::new(sensitivity),
@@ -276,8 +307,14 @@ impl Play {
         }
     }
 
-    /// Takes in new frames and passes each length in microseconds on to `each`.
-    fn frames(&mut self, all: &[Present], pid: u32, mut each: impl FnMut(u32)) {
+    /// Takes in new frames and passes each length in microseconds on to `each`. While another window
+    /// is in use the frames are only shown, not counted: many games slow down on purpose then.
+    fn frames(&mut self, all: &[Present], pid: u32, used: bool, mut each: impl FnMut(u32)) {
+        // The frames around a switch are from both sides of it, so they are not counted either.
+        let count = used && self.used;
+        if used != self.used {
+            (self.used, self.last) = (used, None);
+        }
         let chain = pick_chain(all, pid, self.chain);
         if chain != self.chain {
             (self.chain, self.last) = (chain, None);
@@ -295,20 +332,33 @@ impl Play {
             if time > BREAK {
                 continue;
             }
-            each((time * 1e6).round() as u32);
-            self.frame(time);
+            if count {
+                each((time * 1e6).round() as u32);
+                self.count(time);
+            }
+            self.show(time);
         }
-        while self.recent.front().is_some_and(|r| r.0 < self.clock - 1.0) {
+        if used && !count {
+            self.last = None; // So that the first counted frame starts after the switch.
+        }
+        while self.recent.front().is_some_and(|r| r.0 < self.seen - 1.0) {
             self.recent.pop_front();
         }
     }
 
-    fn frame(&mut self, time: f64) {
+    /// Adds a frame to the figures and graphs of this moment.
+    fn show(&mut self, time: f64) {
+        let (before, ms) = (self.seen, time as f32 * 1000.0);
+        self.seen += time;
+        self.recent.push_back((self.seen, ms));
+        slot(&mut self.tenths, HISTORY, before, self.seen, 0.1, ms);
+    }
+
+    /// Adds a frame to the figures of the whole game.
+    fn count(&mut self, time: f64) {
         let (before, ms) = (self.clock, time as f32 * 1000.0);
         self.clock += time;
-        self.recent.push_back((self.clock, ms));
         self.lengths.add(ms);
-        slot(&mut self.tenths, HISTORY, before, self.clock, 0.1, ms);
         if self.spotter.slow(ms) {
             self.stutters += u32::from(before - self.slow_end > 0.25);
             self.slow_end = self.clock;
@@ -386,6 +436,7 @@ struct Game {
     programs: Programs,
     reading: Reading,
     scan: Option<Scan>,
+    visible: bool,
     /// As it was while the game was last in front, because switching away ends it.
     exclusive: bool,
     tape: Option<Tape>,
@@ -544,6 +595,7 @@ impl<'a> Worker<'a> {
             sensors,
             programs: Programs::default(),
             scan: None,
+            visible: true,
             exclusive: false,
             tape: None,
             turn: 0,
@@ -562,8 +614,11 @@ impl<'a> Worker<'a> {
         g.turn += 1;
         if active {
             g.window = front.window;
+        }
+        g.visible = in_view(g.window as HWND);
+        if active || g.visible {
             let Game { play, tape, .. } = g;
-            play.frames(frames, g.pid, |micros| {
+            play.frames(frames, g.pid, active, |micros| {
                 if let Some(t) = tape {
                     t.clock += f64::from(micros) / 1e6;
                     t.writer.encoder.frame(micros);
@@ -571,7 +626,7 @@ impl<'a> Worker<'a> {
             });
             g.reading = g.sensors.read();
         } else {
-            g.play.last = None; // Time in other windows is left out.
+            g.play.last = None; // Nothing is measured while the game is out of view.
         }
         let at = |t: &Tape| (t.clock + g.play.waiting(now)) as f32;
         if let Some(t) = g.tape.as_mut().filter(|_| active) {
@@ -586,7 +641,7 @@ impl<'a> Worker<'a> {
             }
             g.scan = Some(scan);
             // A different game may have been started while this one is still open.
-            let other = !active && self.finder.look(frames, front, 0.25);
+            let other = !active && self.finder.look(frames, front, 0.25) && another_game(&mut self.passed, front.pid, orders);
             let ignored = !is_game(&g.exe, &orders.ignored);
             if closed || other || ignored {
                 if ignored {
@@ -629,6 +684,7 @@ impl<'a> Worker<'a> {
             game: g.name.clone(),
             exe: g.exe.clone(),
             front,
+            visible: g.visible,
             guard: g.scan.as_ref().and_then(|s| s.guard),
             exclusive: g.exclusive,
             recording: g.tape.is_some(),
@@ -732,16 +788,16 @@ mod tests {
         let mut got = vec![];
         let second = |from: i64| run(7, 5, from, 69_444, 144);
         for s in 0..10 {
-            p.frames(&second(s * 144 * 69_444), 7, |m| got.push(m));
+            p.frames(&second(s * 144 * 69_444), 7, true, |m| got.push(m));
         }
         assert_eq!((got.len(), got[0]), (1439, 6944));
         p.last = None;
-        p.frames(&second(FREQ * 600), 7, |m| got.push(m));
+        p.frames(&second(FREQ * 600), 7, true, |m| got.push(m));
         assert!(got.iter().all(|&m| m < 7000), "time in another window is not a slow frame");
-        p.frames(&second(FREQ * 700), 7, |m| got.push(m));
+        p.frames(&second(FREQ * 700), 7, true, |m| got.push(m));
         assert!(got.iter().all(|&m| m < 7000), "nor is a long load");
         let end = p.last.unwrap();
-        p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, |m| got.push(m));
+        p.frames(&[Present { pid: 7, chain: 5, at: end + FREQ / 10 }], 7, true, |m| got.push(m));
         assert_eq!((got.last(), p.stutters), (Some(&100_000), 1));
 
         let mut live = Live::default();
@@ -753,6 +809,34 @@ mod tests {
         assert_eq!(live.rows[4][1..], ["1", "last at 0:12"]);
         p.fill(&mut live, end + FREQ * 4);
         assert_eq!(live.values[0], "0", "a frozen game shows no frames");
+    }
+
+    #[test]
+    fn time_in_other_windows_is_shown_but_never_counted() {
+        let mut p = Play::new(FREQ, 1);
+        let (mut got, mut at) = (0, 0);
+        let mut go = |p: &mut Play, step: i64, used: bool| {
+            // A quarter of a second.
+            let count = FREQ / 4 / step;
+            p.frames(&run(7, 5, at, step, count), 7, used, |_| got += 1);
+            at += count * step;
+            got
+        };
+        let fps = |p: &Play| {
+            let mut live = Live::default();
+            p.fill(&mut live, p.last.unwrap_or_default());
+            live.values[0].parse::<f32>().unwrap()
+        };
+        (0..20).for_each(|_| _ = go(&mut p, 69_444, true));
+        let (before, clock) = (go(&mut p, 69_444, true), p.clock);
+        // Many games drop to a low rate when another window is in use.
+        (0..20).for_each(|_| _ = go(&mut p, 500_000, false));
+        assert!((19.0..=21.0).contains(&fps(&p)), "the overlay still shows the rate: {}", fps(&p));
+        // The first look after coming back still holds slow frames from before.
+        assert_eq!(go(&mut p, 500_000, true), before);
+        assert_eq!((p.stutters, p.clock, p.lengths.total), (0, clock, before));
+        assert!(go(&mut p, 69_444, true) > before, "and then it counts again");
+        assert_eq!(p.stutters, 0);
     }
 
     #[test]
