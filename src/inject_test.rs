@@ -149,7 +149,10 @@ impl Fake {
     fn start(options: &[&str]) -> Self {
         let here = std::env::current_exe().unwrap();
         let find = |p: &Path| Some(p.join("examples").join("fake_game.exe")).filter(|p| p.exists());
-        let exe = here.ancestors().find_map(find).expect("fake_game is built by `test`");
+        let exe = here.ancestors().find_map(find).expect("build fake_game first");
+        let changed = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_game.rs");
+        assert!(changed(&exe) > changed(&source), "fake_game is older than its source, so build it again");
         let mut child = Command::new(exe)
             .args(["60", "--check"])
             .args(options)
@@ -331,7 +334,77 @@ fn play(options: &[&str]) {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// Opens windows for about half a minute: `.\build.ps1 test inside_a_game -- --ignored --nocapture --test-threads 1`
+/// The app's own way, from the first look at the game to the overlay on its frames and off again.
+#[test]
+#[ignore]
+fn a_click_brings_it_inside_a_game() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let mut game = Fake::start(&["--api", "d3d11"]);
+    let window = unsafe { FindWindowW(w!("FakeGame"), ptr::null()) };
+    let mut app = App::new(Options::default());
+    app.live = sample::live();
+    (app.live.exe, app.live.exclusive) = ("fake_game.exe".into(), true);
+    let (mut hook, px) = (Hook::default(), test_picture(200, 100));
+    let picture = || Picture { px: &px, w: 200, h: 100, alpha: 255, x: 50, y: 0, margin: 8 };
+    let mut until = |app: &mut App, want: Inside| {
+        let start = Instant::now();
+        while app.inside != want {
+            assert!(start.elapsed() < WAIT * 2, "still {:?}", app.inside);
+            hook.update(app, window, Some(picture()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        (hook.update(app, window, Some(picture())), hook.asked)
+    };
+    assert_eq!(until(&mut app, Inside::Ready), (false, false), "nothing happens before the click");
+    assert!(app.covered() && in_modules(game.child.id()) == Ok(false));
+
+    app.act(crate::app::Act::Hook);
+    assert_eq!(until(&mut app, Inside::Drawing), (true, true), "the window is not needed any more");
+    assert!(!app.covered());
+    assert_eq!(game.shows(540, 8, 200, 100), Ok(()));
+
+    app.act(crate::app::Act::Hook);
+    assert_eq!(until(&mut app, Inside::Ready), (false, true));
+    game.clears(550, 16);
+    app.act(crate::app::Act::Hook);
+    until(&mut app, Inside::Drawing);
+
+    // No longer exclusive, so the window takes over again.
+    app.live.exclusive = false;
+    assert!(!hook.update(&mut app, window, Some(picture())));
+    game.clears(550, 16);
+    hook.stop();
+    writeln!(game.child.stdin.as_mut().unwrap(), "quit").unwrap();
+    assert_eq!(game.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+#[ignore]
+fn direct3d_12_is_left_alone_inside_a_game() {
+    let home = scratch("twelve");
+    let mut game = Fake::start(&["--api", "d3d12"]);
+    let pid = game.child.id();
+    let section = Section::new(pid).unwrap();
+    let px = test_picture(64, 32);
+    let picture = Picture { px: &px, w: 64, h: 32, alpha: 255, x: 0, y: 0, margin: 8 };
+    section.put(Some(&picture));
+    assert_eq!(enter(pid, "fake_game.exe", &home), Ok(()));
+    let head = section.head();
+    let start = Instant::now();
+    while head.state.load(Relaxed) != shared::UNSUPPORTED {
+        assert!(start.elapsed() < WAIT, "state {} api {} frames {} code {:x}", head.state.load(Relaxed), head.api.load(Relaxed), head.frames.load(Relaxed), head.code.load(Relaxed));
+        section.put(Some(&picture));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!((head.api.load(Relaxed), head.frames.load(Relaxed)), (12, 0));
+    assert!(game.ask("frames").parse::<u32>().unwrap() > 100);
+    writeln!(game.child.stdin.as_mut().unwrap(), "quit").unwrap();
+    assert_eq!(game.child.wait().unwrap().code(), Some(0));
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Opens windows for about a minute. First `.\build.ps1 build --example fake_game`, and then
+/// `.\build.ps1 test inside_a_game -- --ignored --nocapture --test-threads 1`
 #[test]
 #[ignore]
 fn it_is_drawn_inside_a_game_with_direct3d_11() {
@@ -350,6 +423,7 @@ fn it_is_drawn_inside_a_game_with_every_other_setup() {
         &["--api", "d3d11", "--old"],
         &["--api", "d3d11", "--samples"],
         &["--api", "d3d11", "--srgb"],
+        &["--api", "d3d11", "--light"],
         &["--api", "d3d9", "--ex"],
         &["--api", "d3d9", "--pure"],
         &["--api", "d3d9", "--chain"],

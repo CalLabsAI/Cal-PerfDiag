@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! What the app and the DLL in the game say to each other, through a named piece of memory.
 //! Both build this same file. Neither trusts the other's numbers.
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 const MAGIC: u32 = 0x4844_5043;
 /// Goes up when anything below changes, so an older DLL that is still in a game ignores a newer app.
@@ -59,9 +59,14 @@ pub const FAILED: u32 = 5;
 pub const OPENGL: u32 = 1;
 pub const VULKAN: u32 = 2;
 
-/// The memory's name for one game.
-pub fn name(pid: u32) -> Vec<u16> {
-    format!("Local\\Cal-PerfDiag-overlay-{pid}\0").encode_utf16().collect()
+/// The memory's name for one game, which ends with its id in eight hexadecimal digits.
+pub fn name(pid: u32) -> [u16; 40] {
+    let mut name = [0; 40];
+    let digits = (0..8).map(|i| b"0123456789abcdef"[(pid >> (28 - 4 * i) & 15) as usize]);
+    for (to, from) in name.iter_mut().zip(b"Local\\Cal-PerfDiag-overlay-".iter().copied().chain(digits)) {
+        *to = u16::from(from);
+    }
+    name
 }
 
 /// How many pixels a picture has, if its size makes sense.
@@ -78,6 +83,13 @@ pub fn place(low: i32, high: i32, size: i32, margin: i32, percent: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_game_has_its_own_name() {
+        let text = |pid| String::from_utf16_lossy(&name(pid));
+        assert_eq!(text(0x12ab).trim_end_matches('\0'), r"Local\Cal-PerfDiag-overlay-000012ab");
+        assert!(text(u32::MAX).ends_with('\0'));
+    }
 
     #[test]
     fn only_sizes_that_fit_are_accepted() {

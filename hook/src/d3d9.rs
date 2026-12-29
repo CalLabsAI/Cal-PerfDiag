@@ -12,22 +12,19 @@
 //! still around. So everything made here is freed before a `Reset`, and also as soon as nothing
 //! else holds on to the device.
 use crate::{
-    Inside, Spot,
+    Inside, Lock, Spot,
     com::{Com, Hr, NOTHING, Ptr, check, function, method, table},
     counter, drawn, fail, fresh, loaded, shared,
 };
-use std::{
+use core::{
     ffi::c_void,
     mem, ptr,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
 };
 use windows_sys::{
     Win32::{
         Foundation::HWND,
-        System::{Diagnostics::Debug::FlushInstructionCache, LibraryLoader::GetProcAddress, Memory::*, Threading::GetCurrentProcess},
+        System::{Diagnostics::Debug::FlushInstructionCache, LibraryLoader::GetProcAddress, Memory::*, Threading::{GetCurrentProcess, IsProcessorFeaturePresent, PF_COMPARE_EXCHANGE128}},
         UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP},
     },
     core::{GUID, w},
@@ -142,14 +139,14 @@ unsafe fn abandon(device: Ptr) {
 struct Trap {
     /// Zero while the bytes are Windows' own.
     at: AtomicUsize,
-    bytes: Mutex<u128>,
+    bytes: Lock<u128>,
 }
 
 impl Trap {
-    const NONE: Trap = Trap { at: AtomicUsize::new(0), bytes: Mutex::new(0) };
+    const NONE: Trap = Trap { at: AtomicUsize::new(0), bytes: Lock::new(0) };
 
-    fn set(&self, at: usize, to: usize) -> Hr<()> {
-        let Ok(mut bytes) = self.bytes.lock() else { return Ok(()) };
+    fn set(&'static self, at: usize, to: usize) -> Hr<()> {
+        let mut bytes = self.bytes.lock();
         if self.at.load(Acquire) != 0 {
             return Ok(());
         }
@@ -166,11 +163,11 @@ impl Trap {
         done
     }
 
-    fn clear(&self, to: usize) {
+    fn clear(&'static self, to: usize) {
         if self.at.load(Acquire) == 0 {
             return;
         }
-        let Ok(bytes) = self.bytes.lock() else { return };
+        let bytes = self.bytes.lock();
         let at = self.at.swap(0, AcqRel);
         if at != 0 {
             let _ = swap(at, 0x25ff | (to as u128) << 48 | *bytes >> 112 << 112, *bytes);
@@ -182,7 +179,7 @@ impl Trap {
 /// that a thread that gets there meanwhile runs either the old code or the new.
 fn swap(at: usize, from: u128, to: u128) -> Hr<()> {
     const REFUSED: i32 = 0x8007_0005_u32 as i32;
-    if at % 16 != 0 || !is_x86_feature_detected!("cmpxchg16b") {
+    if at % 16 != 0 || unsafe { IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128) } == 0 {
         return Err(REFUSED);
     }
     unsafe {
@@ -199,7 +196,7 @@ fn swap(at: usize, from: u128, to: u128) -> Hr<()> {
 
 #[target_feature(enable = "cmpxchg16b")]
 unsafe fn exchange(at: *mut u128, from: u128, to: u128) -> u128 {
-    unsafe { std::arch::x86_64::cmpxchg16b(at, from, to, SeqCst, SeqCst) }
+    unsafe { core::arch::x86_64::cmpxchg16b(at, from, to, SeqCst, SeqCst) }
 }
 
 static TRAPS: [Trap; 2] = [Trap::NONE; 2];
@@ -214,8 +211,9 @@ fn catchers() -> [(&'static Trap, usize, usize); 2] {
     [(a, genuine(PRESENT), catch as *const () as usize), (b, genuine(PRESENT_EX), catch_ex as *const () as usize)]
 }
 
-/// Makes sure that the game's device is found. `lost` says that no frame came by for a while.
-pub fn arm(lost: bool) -> Hr<()> {
+/// Makes sure that the game's device is found. `lost` says that no frame came by for a while, and
+/// `never` that none ever did.
+pub fn arm(lost: bool, never: bool) -> Hr<()> {
     if loaded(w!("d3d9.dll")).is_null() || !lost && KNOWN.iter().any(|k| k.device.load(Relaxed) != 0) {
         return Ok(());
     }
@@ -228,8 +226,10 @@ pub fn arm(lost: bool) -> Hr<()> {
             trap.set(at, to)?;
         }
     }
-    // Some games show frames through the swap chain. Finding its table takes a real device, so that comes second.
-    if lost && !TRIED.swap(true, Relaxed) {
+    // Some games show frames through the swap chain. Finding its table takes a real device, which
+    // could get in the way of a game that has the whole screen. So this is the last thing to try, and
+    // is never done during a loading screen of a game where the overlay worked.
+    if never && !TRIED.swap(true, Relaxed) {
         let _ = find(true);
     }
     let chain = CHAIN.load(Relaxed);
@@ -429,7 +429,7 @@ unsafe extern "system" fn release(device: Ptr) -> u32 {
     }
 }
 
-static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static HELD: Lock<Option<Held>> = Lock::new(None);
 static HOLDS: AtomicBool = AtomicBool::new(false);
 /// The device that `HELD` belongs to, and how much of its count comes from there.
 static HOLDER: AtomicUsize = AtomicUsize::new(0);
@@ -439,12 +439,11 @@ static COUNTS: AtomicU32 = AtomicU32::new(0);
 fn let_go(device: Ptr) {
     if HOLDER.load(Acquire) == device as usize {
         // Another thread only has this for as long as it takes to draw.
-        if let Ok(mut held) = HELD.lock() {
-            HOLDER.store(0, Release);
-            COUNTS.store(0, Release);
-            *held = None;
-            HOLDS.store(false, Release);
-        }
+        let mut held = HELD.lock();
+        HOLDER.store(0, Release);
+        COUNTS.store(0, Release);
+        *held = None;
+        HOLDS.store(false, Release);
     }
 }
 
@@ -461,12 +460,12 @@ unsafe fn frame(device: Ptr, from: Ptr, place: usize) {
     }
     let start = counter();
     let result = match HELD.try_lock() {
-        Ok(mut held) => unsafe {
+        Some(mut held) => unsafe {
             let result = draw(&mut held, device, from, place);
             HOLDS.store(held.is_some(), Release);
             result
         },
-        Err(_) => return,
+        None => return,
     };
     match result {
         Ok(true) => drawn(9, start),

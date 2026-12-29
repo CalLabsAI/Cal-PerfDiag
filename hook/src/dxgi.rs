@@ -8,17 +8,14 @@
 //! What is kept does keep the game's device alive, and with it the hold on the window. So it is
 //! freed as soon as the swap chain goes, before the game makes a new one.
 use crate::{
-    Inside, Spot,
+    Inside, Lock, Spot,
     com::{Com, Hr, Ptr, check, function, method, table},
     counter, drawn, fail, foreign, fresh, loaded, shared,
 };
-use std::{
+use core::{
     ffi::c_void,
     mem, ptr,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::*},
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::*},
 };
 use windows_sys::{
     Win32::{
@@ -101,7 +98,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 static RELEASE: Entry = Entry::new(2);
 static PRESENT: Entry = Entry::new(8);
 static PRESENT1: Entry = Entry::new(22);
-static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static HELD: Lock<Option<Held>> = Lock::new(None);
 /// Whether `HELD` has something, readable without the lock.
 static HOLDS: AtomicBool = AtomicBool::new(false);
 /// The swap chain that `HELD` was made for.
@@ -210,11 +207,10 @@ unsafe extern "system" fn release(chain: Ptr) -> u32 {
     let left = unsafe { function::<LetGo>(RELEASE.before.load(Acquire))(chain) };
     if left == 0 && CHAIN.load(Acquire) == chain as usize {
         // Another thread only has this for as long as it takes to draw.
-        if let Ok(mut held) = HELD.lock() {
-            CHAIN.store(0, Release);
-            *held = None;
-            HOLDS.store(false, Release);
-        }
+        let mut held = HELD.lock();
+        CHAIN.store(0, Release);
+        *held = None;
+        HOLDS.store(false, Release);
     }
     left
 }
@@ -226,7 +222,7 @@ fn frame(chain: Ptr, flags: u32) {
     if flags & TEST != 0 {
         return;
     }
-    let Ok(mut held) = HELD.try_lock() else { return };
+    let Some(mut held) = HELD.try_lock() else { return };
     if !crate::active() {
         if held.is_some() {
             *held = None;

@@ -38,5 +38,6 @@ panic = "abort"
 strip = true
 
 [profile.dev]
+panic = "abort"
 opt-level = 1
 debug = 0

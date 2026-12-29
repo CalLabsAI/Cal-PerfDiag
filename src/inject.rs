@@ -45,6 +45,7 @@ use windows_sys::{
 };
 
 #[path = "../hook/src/shared.rs"]
+#[allow(dead_code)] // Some of it is only for the DLL.
 pub mod shared;
 
 /// The DLL. Empty when the app was built without `build.ps1`.

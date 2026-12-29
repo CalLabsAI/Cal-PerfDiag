@@ -5,12 +5,13 @@
 //! that uses the CPU for a second at every stutter, so the right answer is known.
 //! At the end it prints how many frames and stutters it made. Usage: `fake_game [seconds] [options]`
 //!
-//! - `--api d3d9` or `--api d3d11`: what to draw with.
+//! - `--api d3d9`, `--api d3d11` or `--api d3d12`: what to draw with. The last one only shows empty frames.
 //! - `--exclusive`: takes the whole screen for itself, as games with that setting do. The screen
 //!   changes to 1280 x 720 while it runs.
 //! - `--ex`, `--pure`: the other kinds of Direct3D 9 device. `--chain`: shows its frames through the swap chain.
 //! - `--old`: Direct3D 11 with one back buffer that gets copied. `--samples`: four samples for each dot.
-//!   `--srgb`: a back buffer that converts colours. `--present1`: the newer call.
+//!   `--srgb`: a back buffer that converts colours. `--light`: one that holds light, as fractions.
+//!   `--present1`: the newer call.
 //! - `--check`: takes orders from standard input, for the test of the overlay inside games.
 //!   `at x y` prints the colour there in the last frame, `size w h` resizes, `again` makes the device again,
 //!   `frames` prints the count, and `quit` ends. Prints `changed` if something altered its settings.
@@ -112,11 +113,11 @@ impl Eleven {
             let create: Create = mem::transmute(create.expect("DirectX 11 is missing"));
             // Two buffers, 32-bit colour, drawn to, and swapped without copying.
             let old = has("--old") || has("--samples") || has("--srgb");
+            let format = if has("--srgb") { 29 } else if has("--light") { 10 } else { 28 };
             let (buffers, effect) = if old { (1, 1) } else if has("--check") { (2, 3) } else { (2, 4) };
             let samples = if has("--samples") { [4, 0] } else { [1, 0] };
             let desc = SwapChainDesc {
-                size: [1280, 720], refresh: [0; 2], format: [if has("--srgb") { 29 } else { 28 }, 0, 0], samples, usage: 0x20,
-                buffers, window, windowed: 1, effect, flags: mode_switch(),
+                size: [1280, 720], refresh: [0; 2], format: [format, 0, 0], samples, usage: 0x20, buffers, window, windowed: 1, effect, flags: mode_switch(),
             };
             let mut g = Eleven {
                 chain: ptr::null_mut(), device: ptr::null_mut(), context: ptr::null_mut(), view: ptr::null_mut(),
@@ -191,8 +192,13 @@ impl Game for Eleven {
             let mut to: (*mut u8, u32, u32) = (ptr::null_mut(), 0, 0);
             type Map = unsafe extern "system" fn(Ptr, Ptr, u32, u32, u32, *mut (*mut u8, u32, u32)) -> i32;
             good("reading", method::<Map>(c, 14)(c, copy, 0, 1, 0, &mut to));
-            let p = to.0.add((y * to.1 + x * 4) as usize);
-            let rgb = [*p, *p.add(1), *p.add(2)];
+            let rgb = if format == 10 {
+                let p = to.0.add((y * to.1 + x * 8) as usize).cast::<u16>();
+                [fraction(*p), fraction(*p.add(1)), fraction(*p.add(2))]
+            } else {
+                let p = to.0.add((y * to.1 + x * 4) as usize);
+                [*p, *p.add(1), *p.add(2)]
+            };
             method::<unsafe extern "system" fn(Ptr, Ptr, u32)>(c, 15)(c, copy, 0);
             [buffer, single, copy].iter().for_each(|t| _ = release(*t));
             rgb
@@ -262,6 +268,60 @@ impl Game for Eleven {
             release(self.context);
             release(self.device)
         }
+    }
+}
+
+/// A 16-bit fraction from 0 to 1, as a byte.
+fn fraction(v: u16) -> u8 {
+    let (power, part) = (i32::from(v >> 10 & 31), f32::from(v & 1023) / 1024.0);
+    let value = if power == 0 { part * 2f32.powi(-14) } else { (1.0 + part) * 2f32.powi(power - 15) };
+    (value * 255.0).round() as u8
+}
+
+/// Shows frames without drawing anything on them.
+struct Twelve {
+    chain: Ptr,
+}
+
+impl Twelve {
+    unsafe fn new(window: HWND) -> Self {
+        unsafe {
+            let find = |dll, name: &std::ffi::CStr| GetProcAddress(LoadLibraryW(dll), name.as_ptr().cast()).expect("DirectX 12 is missing");
+            type Device = unsafe extern "system" fn(Ptr, u32, *const GUID, *mut Ptr) -> i32;
+            type Factory = unsafe extern "system" fn(*const GUID, *mut Ptr) -> i32;
+            let device: Device = mem::transmute(find(w!("d3d12.dll"), c"D3D12CreateDevice"));
+            let factory: Factory = mem::transmute(find(w!("dxgi.dll"), c"CreateDXGIFactory1"));
+            let (mut d, mut f, mut queue, mut chain) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            good("DirectX 12", device(ptr::null_mut(), 0xb000, &GUID::from_u128(0x189819f1_1db6_4b57_be54_1821339b85f7), &mut d));
+            good("DXGI", factory(&GUID::from_u128(0x7b7166ec_21c7_44ae_b21a_c9ae321ae369), &mut f));
+            type Queue = unsafe extern "system" fn(Ptr, *const [u32; 4], *const GUID, *mut Ptr) -> i32;
+            let id = GUID::from_u128(0x0ec870a6_5d7e_4c22_8cfc_5baae07616ed);
+            good("a queue", method::<Queue>(d, 8)(d, &[0; 4], &id, &mut queue));
+            let desc = SwapChainDesc {
+                size: [1280, 720], refresh: [0; 2], format: [28, 0, 0], samples: [1, 0], usage: 0x20, buffers: 2, window,
+                windowed: 1, effect: 4, flags: 0,
+            };
+            type Chain = unsafe extern "system" fn(Ptr, Ptr, *const SwapChainDesc, *mut Ptr) -> i32;
+            good("a swap chain", method::<Chain>(f, 10)(f, queue, &desc, &mut chain));
+            Self { chain }
+        }
+    }
+}
+
+impl Game for Twelve {
+    unsafe fn at(&mut self, _: u32, _: u32) -> [u8; 3] {
+        [0; 3]
+    }
+    unsafe fn draw(&mut self, _: [f32; 4]) {}
+    unsafe fn show(&mut self) {
+        good("showing a frame", unsafe { method::<unsafe extern "system" fn(Ptr, u32, u32) -> i32>(self.chain, 8)(self.chain, 0, 0) });
+    }
+    unsafe fn same(&mut self) -> bool {
+        true
+    }
+    unsafe fn resize(&mut self, _: u32, _: u32) {}
+    unsafe fn end(&mut self) -> u32 {
+        0
     }
 }
 
@@ -501,8 +561,14 @@ unsafe fn obey(orders: &Receiver<String>, game: &mut Box<dyn Game>, window: HWND
 
 unsafe fn start(window: HWND) -> Box<dyn Game> {
     let args: Vec<String> = std::env::args().collect();
-    let nine = args.windows(2).any(|a| a[0] == "--api" && a[1] == "d3d9");
-    unsafe { if nine { Box::new(Nine::new(window)) } else { Box::new(Eleven::new(window)) } }
+    let api = args.windows(2).find(|a| a[0] == "--api").map(|a| a[1].as_str());
+    unsafe {
+        match api {
+            Some("d3d9") => Box::new(Nine::new(window)),
+            Some("d3d12") => Box::new(Twelve::new(window)),
+            _ => Box::new(Eleven::new(window)),
+        }
+    }
 }
 
 fn main() {

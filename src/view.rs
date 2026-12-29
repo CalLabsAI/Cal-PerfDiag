@@ -681,6 +681,7 @@ impl View<'_> {
         let part = |v: &mut Self, y: &mut f32, head: &str, lines: &[(&str, u32)]| {
             v.say(LEFT, *y, head, ink.text);
             for (line, shade) in lines {
+                debug_assert!(font::width(Face::Text, S, line) <= WIDE, "too long: {line}");
                 *y += 20.0;
                 v.say(LEFT, *y, line, *shade);
             }
@@ -697,7 +698,7 @@ impl View<'_> {
         ]);
         part(self, &mut at, "Best: set the game to borderless", &[
             ("It is in the video settings of most games, often called borderless", ink.muted),
-            ("window or fullscreen window. Nothing touches the game that way.", ink.muted),
+            ("window or fullscreen window. It leaves the game alone.", ink.muted),
         ]);
         let hooked = self.app.hooked();
         let title = if hooked { "Drawn inside the game" } else { "Or: load the overlay into the game" };
@@ -1042,6 +1043,7 @@ fn graph_top(list: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inject::Reason;
 
     fn show(app: &mut App, height: f32) -> Canvas {
         let scale = 1.25;
@@ -1081,7 +1083,7 @@ mod tests {
     #[test]
     fn every_screen_draws_at_every_size() {
         use Screen::*;
-        for screen in [Live, Report, Details, Sessions, Overlay, Readings, Text, Colours, Layout, Settings, Ignored] {
+        for screen in [Live, Report, Details, Sessions, Overlay, Whole, Readings, Text, Colours, Layout, Settings, Ignored] {
             for (theme, height) in [(0, HEIGHT), (1, 300.0), (0, 1400.0)] {
                 let mut app = App::sample(Options { theme, ..Options::default() });
                 app.act(Act::Go(screen));
@@ -1161,10 +1163,63 @@ mod tests {
         };
         assert!(differs(&mut app, Screen::Live) && differs(&mut app, Screen::Overlay));
         assert!(app.covered());
+        app.inside = Inside::Drawing;
+        assert!(!app.covered() && app.alone(), "it is on the game's own frames then");
+        app.inside = Inside::Checking;
         app.opts.show = false;
         assert!(!app.covered() && !differs(&mut app, Screen::Live), "an overlay that is off is not missed");
         (app.opts.show, app.live.guard) = (true, Some("Riot Vanguard"));
         assert!(!app.covered(), "the anti-cheat is the reason then");
+    }
+
+    #[test]
+    fn loading_the_overlay_into_a_game_takes_a_click_for_each_game() {
+        let mut app = start();
+        app.live.exclusive = true;
+        let offered = |app: &App| app.frame.hits.iter().any(|h| h.act == Act::Hook);
+        click(&mut app, Act::Go(Screen::Live));
+        click(&mut app, Act::Go(Screen::Whole));
+        assert!(!offered(&app), "not before the check is done");
+        for inside in [Inside::Refused("BattlEye"), Inside::Impossible(Reason::Bits32)] {
+            app.inside = inside;
+            show(&mut app, HEIGHT);
+            assert!(!offered(&app));
+            app.act(Act::Hook);
+            assert!(app.opts.hooked.is_empty(), "there is no way around it");
+        }
+        app.inside = Inside::Ready;
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Hook);
+        assert!(app.hooked() && app.opts.hooked == ["sample.exe"]);
+        app.live.exe = "other.exe".into();
+        assert!(!app.hooked(), "allowing one game must not allow the next");
+        app.live.exe = "sample.exe".into();
+        click(&mut app, Act::Hook);
+        assert!(app.opts.hooked.is_empty(), "it can be taken back");
+    }
+
+    #[test]
+    fn every_state_of_the_overlay_inside_a_game_fits() {
+        let reasons = [
+            Reason::NotBuilt, Reason::Bits32, Reason::Api("Direct3D 12"), Reason::Windows(5), Reason::Windows(1450), Reason::File,
+            Reason::NotLoaded, Reason::Silent, Reason::Drawing(0x887a_0005),
+        ];
+        for r in &reasons {
+            assert!(font::width(Face::Text, S, &r.text()) <= WIDE, "{r:?}");
+        }
+        let states = [Inside::Checking, Inside::Ready, Inside::Refused("HoYoverse's anti-cheat"), Inside::Loading, Inside::Drawing];
+        for inside in states.into_iter().chain(reasons.map(Inside::Impossible)) {
+            for hooked in [false, true] {
+                let mut app = start();
+                (app.live.exclusive, app.inside) = (true, inside.clone());
+                app.opts.hooked = if hooked { vec!["sample.exe".into()] } else { vec![] };
+                for screen in [Screen::Live, Screen::Overlay, Screen::Whole] {
+                    app.act(Act::Go(screen));
+                    show(&mut app, HEIGHT);
+                    assert!(app.frame.hits.iter().all(|h| h.r.right() <= WIDTH), "{inside:?} on {screen:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1559,7 +1614,7 @@ mod tests {
                 a.act(Act::Go(Sessions));
             })),
             ("live-exclusive", Box::new(|a| {
-                a.live.exclusive = true;
+                (a.live.exclusive, a.inside) = (true, Inside::Ready);
                 a.act(Act::Go(Live));
             })),
             ("live-skipped", Box::new(|a| {
@@ -1568,8 +1623,33 @@ mod tests {
                 a.act(Act::Go(Live));
             })),
             ("overlay-exclusive", Box::new(|a| {
-                a.live.exclusive = true;
+                (a.live.exclusive, a.inside) = (true, Inside::Ready);
                 a.act(Act::Go(Overlay));
+            })),
+            ("live-inside", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Drawing);
+                a.act(Act::Go(Live));
+            })),
+            ("overlay-inside", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Drawing);
+                a.act(Act::Go(Overlay));
+            })),
+            ("whole-ready", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Ready);
+                a.act(Act::Go(Whole));
+            })),
+            ("whole-refused", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Refused("Easy Anti-Cheat"));
+                a.act(Act::Go(Whole));
+            })),
+            ("whole-inside", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Drawing);
+                a.opts.hooked = vec![a.live.exe.clone()];
+                a.act(Act::Go(Whole));
+            })),
+            ("whole-impossible", Box::new(|a| {
+                (a.live.exclusive, a.inside) = (true, Inside::Impossible(Reason::Api("Direct3D 12")));
+                a.act(Act::Go(Whole));
             })),
             ("report", Box::new(|_| {})),
             ("details", Box::new(|a| a.act(Act::Go(Details)))),
@@ -1614,7 +1694,7 @@ mod tests {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shots");
         std::fs::create_dir_all(&folder).unwrap();
         let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
-        let mut sheet = Canvas::new(w * 5 + 96, h * 4 + 80, 1.0, Some(0x3a4a55));
+        let mut sheet = Canvas::new(w * 5 + 96, h * 5 + 96, 1.0, Some(0x3a4a55));
         for (i, (name, set)) in views.into_iter().enumerate() {
             let mut app = start();
             set(&mut app);

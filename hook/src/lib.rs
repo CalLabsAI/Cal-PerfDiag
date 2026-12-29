@@ -12,22 +12,23 @@
 //! have kept the address of one, and unloading would then crash the game.
 //!
 //! A panic would end the game, so nothing here may panic: no indexing, no `unwrap`.
-#![cfg(windows)]
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+
+mod base;
 mod com;
 mod d3d9;
 mod dxgi;
 mod shared;
 
-use shared::Header;
-use std::{
-    cell::Cell,
+use alloc::vec::Vec;
+use base::{Held, Inside, Lock};
+use core::{
     ffi::c_void,
     ptr,
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering::*, fence},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::*, fence},
 };
+use shared::Header;
 use windows_sys::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HMODULE},
@@ -52,7 +53,7 @@ static FRAMES: AtomicU32 = AtomicU32::new(0);
 static COST: AtomicU32 = AtomicU32::new(0);
 
 /// The newest picture. The game's thread only ever tries this lock and never waits for it.
-static SHOWN: Mutex<Shown> = Mutex::new(Shown { spot: Spot::NONE, px: vec![] });
+static SHOWN: Lock<Shown> = Lock::new(Shown { spot: Spot::NONE, px: Vec::new() });
 /// Goes up with each new picture.
 static TURN: AtomicU32 = AtomicU32::new(0);
 
@@ -83,35 +84,14 @@ struct Shown {
 }
 
 /// The picture, if it changed since turn `seen` and is free right now.
-fn fresh(seen: &mut u32) -> Option<MutexGuard<'static, Shown>> {
+fn fresh(seen: &mut u32) -> Option<Held<Shown>> {
     let turn = TURN.load(Acquire);
     if turn == *seen {
         return None;
     }
-    let shown = SHOWN.try_lock().ok()?;
+    let shown = SHOWN.try_lock()?;
     *seen = turn;
     Some(shown)
-}
-
-thread_local!(static DEPTH: Cell<u32> = const { Cell::new(0) });
-
-/// Marks that this thread is inside one of the replaced functions. Windows' own functions call each
-/// other, and only the outermost call may draw.
-struct Inside {
-    outer: bool,
-}
-
-impl Inside {
-    fn new() -> Self {
-        let before = DEPTH.with(|d| d.replace(d.get().saturating_add(1)));
-        Self { outer: before == 0 }
-    }
-}
-
-impl Drop for Inside {
-    fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
 }
 
 fn counter() -> i64 {
@@ -203,18 +183,23 @@ impl Link {
             margin: read(&head.margin).min(200),
         };
         let Some(all) = shared::pixels(spot.w, spot.h) else { return };
-        let mut px = vec![0u32; all];
-        // SAFETY: `pixels` made sure that this many fit behind the header.
-        unsafe { ptr::copy_nonoverlapping(self.base.byte_add(shared::PICTURE).cast::<u32>(), px.as_mut_ptr(), all) };
+        let mut px: Vec<u32> = Vec::new();
+        if px.try_reserve_exact(all).is_err() {
+            return;
+        }
+        // SAFETY: `pixels` made sure that this many fit behind the header, and there is room for them.
+        unsafe {
+            ptr::copy_nonoverlapping(self.base.byte_add(shared::PICTURE).cast::<u32>(), px.as_mut_ptr(), all);
+            px.set_len(all);
+        }
         fence(Acquire);
         if head.turn.load(Relaxed) != turn {
             return; // Written to meanwhile, so the next look takes it.
         }
         *last = turn;
-        if let Ok(mut shown) = SHOWN.lock() {
-            *shown = Shown { spot, px };
-            TURN.fetch_add(1, Release);
-        }
+        // The old picture is freed after the lock is, so that the game's thread does not miss it.
+        let _old = core::mem::replace(&mut *SHOWN.lock(), Shown { spot, px });
+        TURN.fetch_add(1, Release);
     }
 
     fn report(&self, state: u32) {
@@ -284,7 +269,7 @@ fn serve(link: &Link) {
                 // made its Direct3D 9 device again has to be found again.
                 if still < 2 {
                     d3d9::disarm();
-                } else if let Err(code) = d3d9::arm(still > QUIET)
+                } else if let Err(code) = d3d9::arm(still > QUIET, still > 2 * QUIET && frames == 0)
                     && frames == 0
                 {
                     fail(code);
@@ -304,6 +289,9 @@ fn serve(link: &Link) {
 }
 
 unsafe extern "system" fn work(_: *mut c_void) -> u32 {
+    if !base::prepare() {
+        return 1;
+    }
     loop {
         if let Some(link) = Link::open() {
             serve(&link);

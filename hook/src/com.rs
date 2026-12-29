@@ -1,7 +1,7 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
 //! The little of COM that is needed: calling methods by their place, and letting go of objects.
-use std::{ffi::c_void, mem, ptr};
+use core::{ffi::c_void, mem, ptr};
 use windows_sys::core::GUID;
 
 pub type Ptr = *mut c_void;
