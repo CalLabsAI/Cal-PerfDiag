@@ -528,22 +528,25 @@ fn stack(over: HWND, game: HWND, top: bool) {
     let put = |after: HWND| unsafe {
         SetWindowPos(over, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     };
-    if top || on_top(game) {
-        if !on_top(over) {
+    // Windows keeps the windows that are always on top apart from the ordinary ones.
+    let band = on_top(game);
+    if top {
+        if band || !on_top(over) {
             put(HWND_TOPMOST);
         }
         return;
     }
-    let above = unsafe { GetWindow(game, GW_HWNDPREV) };
-    if above == over && !on_top(over) {
+    let above = || unsafe { GetWindow(game, GW_HWNDPREV) };
+    if above() == over && on_top(over) == band {
         return;
     }
-    if on_top(over) || above.is_null() || on_top(above) {
-        put(HWND_NOTOPMOST); // Above every ordinary window, which is right if the game is the first.
+    let first = above().is_null() || on_top(above()) != band;
+    if first || on_top(over) != band {
+        put(if band { HWND_TOPMOST } else { HWND_NOTOPMOST });
     }
-    let above = unsafe { GetWindow(game, GW_HWNDPREV) };
-    if above != over && !above.is_null() && !on_top(above) {
-        put(above);
+    let next = above();
+    if next != over && !next.is_null() && on_top(next) == band {
+        put(next);
     }
 }
 
