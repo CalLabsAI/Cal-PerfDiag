@@ -6,6 +6,7 @@ use crate::analyse::{SHORTEST, Spotter, size};
 use crate::font;
 use crate::loading;
 use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
+use crate::name::{self, Name};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
 use crate::trace::{self, Present, Refused, Trace};
@@ -25,11 +26,23 @@ use windows_sys::Win32::{
 /// Posted to the main window when `Capture::news` has something.
 pub const NEWS: u32 = WM_APP + 1;
 
-/// Apps that draw steadily but are not games.
+/// Apps that draw steadily but are not games, without the spaces in their file names.
 const NOT_GAMES: &str = " applicationframehost brave chrome claude code devenv discord dwm epicgameslauncher explorer \
     firefox mmc mpc-be64 mpc-hc64 mpv msedge msedgewebview2 notepad obs64 opera photoshop potplayermini64 powershell \
     screenclippinghost searchhost shellexperiencehost slack spotify startmenuexperiencehost steam steamwebhelper \
-    systemsettings taskmgr teams vivaldi vlc windowsterminal wmplayer zen zoom ";
+    systemsettings taskmgr teams vivaldi vlc windowsterminal wmplayer zen zoom \
+    amazongames amazongamesui battle.net battle.netlauncher curseforge eabackgroundservice eadesktop ealauncher \
+    epicwebhelper galaxyclient galaxyclienthelper heroic itch launchbox bigbox leagueclient leagueclientux \
+    leagueclientuxrender minecraftlauncher modrinthapp multimc origin originwebhelperservice playnite.desktopapp \
+    playnite.fullscreenapp prismlauncher riotclient riotclientservices riotclientux riotclientuxrender \
+    rockstargameslauncher socialclubhelper ubisoftconnect uplaywebcore upc vortex xboxpcapp \
+    crashhandler crashpad_handler crashreportclient crashreporter crashsender unitycrashhandler32 unitycrashhandler64 \
+    lively lively.player.cefsharp livelywpf rainmeter wallpaper32 wallpaper64 wallpaperengine \
+    bandicam bdcam camtasia captura fraps gamebar medal nvidiaapp nvidiaoverlay nvidiashare obs32 overwolf \
+    overwolfbrowser radeonsoftware screentogif sharex streamlabsdesktop streamlabsobs xsplit.broadcaster xsplit.core \
+    kodi microsoft.media.player mpc-be mpc-hc mpvnet plex plexhtpc potplayer potplayer64 potplayermini smplayer stremio \
+    video.ui capframex cpuz_x32 cpuz_x64 frameview gpu-z hwinfo32 hwinfo64 hwmonitor msiafterburner rtss vrcompositor vrmonitor \
+    chromium iexplore librewolf thorium waterfox signal streamdeck telegram whatsapp ";
 
 /// What the user wants, sent from the window.
 #[derive(Clone, Default)]
@@ -139,23 +152,13 @@ fn exclusive() -> bool {
     unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
 }
 
-/// The game's title if it reads well, and otherwise its file name.
-fn title(window: isize, exe: &str) -> String {
-    let mut raw = [0u16; 128];
+fn title(window: isize) -> String {
+    let mut raw = [0u16; 256];
     let n = unsafe { GetWindowTextW(window as HWND, raw.as_mut_ptr(), raw.len() as i32) };
-    pick_title(&String::from_utf16_lossy(&raw[..n.max(0) as usize]), exe)
+    String::from_utf16_lossy(&raw[..n.max(0) as usize])
 }
 
-fn pick_title(window: &str, exe: &str) -> String {
-    let clean: String = window.chars().filter(|c| !"™®©".contains(*c)).collect();
-    let clean = clean.trim();
-    let good = (2..=40).contains(&clean.chars().count())
-        && clean.chars().all(font::has)
-        && !clean.to_lowercase().contains("fps");
-    if good { clean.into() } else { stem(exe).into() }
-}
-
-fn stem(exe: &str) -> &str {
+pub fn stem(exe: &str) -> &str {
     if exe.to_lowercase().ends_with(".exe") { &exe[..exe.len() - 4] } else { exe }
 }
 
@@ -164,7 +167,7 @@ fn is_ignored(exe: &str, ignored: &[String]) -> bool {
 }
 
 fn is_game(exe: &str, ignored: &[String]) -> bool {
-    let name = stem(exe).to_lowercase();
+    let name = stem(exe).to_lowercase().replace(' ', "");
     !name.is_empty() && !NOT_GAMES.contains(&format!(" {name} ")) && !is_ignored(exe, ignored)
 }
 
@@ -176,6 +179,7 @@ fn another_game(passed: &mut (u32, usize), pid: u32, orders: &Orders) -> bool {
         return false;
     }
     let game = pid != std::process::id() && Programs::default().name(pid).is_some_and(|exe| is_game(&exe, &orders.ignored));
+    let game = game && !name::runs_from_windows(pid);
     if !game {
         *passed = now;
     }
@@ -478,7 +482,7 @@ struct Game {
     pid: u32,
     window: isize,
     exe: String,
-    name: String,
+    name: Name,
     play: Play,
     sensors: Sensors,
     programs: Programs,
@@ -506,7 +510,9 @@ struct Found {
     pid: u32,
     window: isize,
     exe: String,
-    name: String,
+    /// The window title that the name was made with.
+    title: String,
+    name: Name,
 }
 
 struct Worker<'a> {
@@ -601,7 +607,7 @@ impl<'a> Worker<'a> {
         self.told = now;
         let mut live = Live::default();
         match (now, &self.found) {
-            (Some((looks, front)), Some(f)) => (live.attaching, live.looks, live.front) = (f.name.clone(), looks, front),
+            (Some((looks, front)), Some(f)) => (live.attaching, live.looks, live.front) = (f.name.name.clone(), looks, front),
             _ => self.found = None,
         }
         self.tell(live);
@@ -631,22 +637,33 @@ impl<'a> Worker<'a> {
                 }
                 return;
             }
+            let title = title(front.window);
+            let name = name::resolve(front.pid, &title, &exe);
+            if name::in_windows(&name.path) {
+                self.passed = now;
+                return self.attaching(None);
+            }
             self.passed = (0, 0);
             self.skipped.clear();
             self.told = None;
-            self.found = Some(Found { pid: front.pid, window: front.window, name: title(front.window, &exe), exe });
+            self.found = Some(Found { pid: front.pid, window: front.window, title, name, exe });
         }
         self.attaching(Some((self.finder.good, true)));
         if !ready {
             return;
         }
-        let Some(Found { exe, .. }) = self.found.take() else { return };
+        let Some(Found { exe, title: before, mut name, .. }) = self.found.take() else { return };
+        // Many games open with a different title. A launcher's name does not depend on it.
+        let title = if name.sure() { before.clone() } else { title(front.window) };
+        if title != before {
+            name = name::resolve(front.pid, &title, &exe);
+        }
         self.told = None;
         let mut sensors = Sensors::new();
         let mut game = Game {
             pid: front.pid,
             window: front.window,
-            name: title(front.window, &exe),
+            name,
             exe,
             play: Play::new(self.freq, orders.sensitivity),
             reading: sensors.read(),
@@ -659,7 +676,7 @@ impl<'a> Worker<'a> {
             turn: 0,
         };
         if orders.auto {
-            game.tape = tape(&self.folder, &game.name);
+            game.tape = tape(&self.folder, &game.name.name);
         }
         self.finder = Finder::default();
         self.game = Some(game);
@@ -715,7 +732,7 @@ impl<'a> Worker<'a> {
         }
         match orders.record {
             Some(true) if g.tape.is_none() => {
-                g.tape = tape(&self.folder, &g.name).map(|t| Tape { start: g.play.clock, ..t });
+                g.tape = tape(&self.folder, &g.name.name).map(|t| Tape { start: g.play.clock, ..t });
             }
             Some(false) => self.finished |= g.close(),
             _ => {}
@@ -740,7 +757,8 @@ impl<'a> Worker<'a> {
     fn live(&self, front: bool, now: i64) -> Live {
         let Some(g) = &self.game else { return Live::default() };
         let mut live = Live {
-            game: g.name.clone(),
+            game: g.name.name.clone(),
+            origin: g.name.origin(&g.exe),
             exe: g.exe.clone(),
             front,
             visible: g.visible,
@@ -817,20 +835,12 @@ mod tests {
     #[test]
     fn known_apps_and_ignored_apps_are_not_games() {
         let ignored = ["My App.exe".to_string()];
-        for name in ["chrome.exe", "Discord.exe", "EXPLORER.EXE", "my app.exe", "", ".exe"] {
+        for name in ["chrome.exe", "Discord.exe", "EXPLORER.EXE", "my app.exe", "", ".exe", "EADesktop.exe", "Riot Client.exe", "wallpaper64.exe"] {
             assert!(!is_game(name, &ignored), "{name}");
         }
-        for name in ["eldenring.exe", "cod.exe", "Game", "chromehounds.exe"] {
+        for name in ["eldenring.exe", "cod.exe", "Game", "chromehounds.exe", "client.exe", "Launcher.exe"] {
             assert!(is_game(name, &ignored), "{name}");
         }
-    }
-
-    #[test]
-    fn titles_are_readable() {
-        assert_eq!(pick_title("ELDEN RING™", "eldenring.exe"), "ELDEN RING");
-        assert_eq!(pick_title("原神", "GenshinImpact.exe"), "GenshinImpact");
-        assert_eq!(pick_title("My Game | 144 FPS", "mygame.exe"), "mygame");
-        assert_eq!(pick_title("", "Game.EXE"), "Game");
     }
 
     #[test]

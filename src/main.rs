@@ -10,6 +10,7 @@ mod font;
 mod fonts;
 mod loading;
 mod model;
+mod name;
 mod overlay;
 mod paint;
 #[cfg(test)]
