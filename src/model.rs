@@ -302,6 +302,10 @@ pub struct Live {
     pub skipped: String,
     /// Whether the game, or the one being attached to, is the window being used.
     pub front: bool,
+    /// The game's window can be seen: it is not minimised, hidden or on another desktop.
+    pub visible: bool,
+    /// The game is loading, so slow frames are not counted as stutters.
+    pub loading: bool,
     /// A running anti-cheat that is strict about overlays.
     pub guard: Option<&'static str>,
     /// The game has the whole screen to itself, so Windows shows no other window over it.
@@ -422,6 +426,8 @@ pub mod sample {
             looks: 0,
             skipped: String::new(),
             front: true,
+            visible: true,
+            loading: false,
             guard: None,
             exclusive: false,
             problem: None,
