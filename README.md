@@ -17,7 +17,7 @@
 
 ### Stream Deck
 
-Download `Cal-PerfDiag.streamDeckPlugin` from the [latest release](https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest) and double-click it. It needs Stream Deck 6.4 or newer, and PerfDiag has to be running. PerfDiag opens no network port for it.
+Download `Cal-PerfDiag.streamDeckPlugin` from the [latest release](https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest) and double-click it. Then drag its keys to your Stream Deck: **Live reading**, **Overlay**, **Next preset**, **Record** and **Open PerfDiag**. It needs Stream Deck 6.4 or newer, and PerfDiag has to be running. PerfDiag opens no network port for it.
 
 ### Exclusive fullscreen
 
@@ -32,7 +32,7 @@ If a game has no such setting, PerfDiag can load a small DLL into it that draws 
 
 ### Good to know
 
-- **Updating:** right-click the icon by the clock and choose **Quit**, then put the new exe in place of the old one. Settings and recordings are in `Cal-PerfDiag-data` beside it, and carry over.
+- **Updating:** right-click the icon by the clock and choose **Quit**, then put the new exe in place of the old one. While the old one still runs, opening the new one only brings the old one back. Settings and recordings are in `Cal-PerfDiag-data` beside it, and carry over.
 - **Older reports** keep the name they were saved with, so a game with a better name now starts a new group. Loading is left out of them too.
 - **Exported frames** have a new column, `loading`, which is 1 while the game was loading.
 
@@ -65,5 +65,5 @@ If a game has no such setting, PerfDiag can load a small DLL into it that draws 
 <p align="center"><img src="assets/readme/overlay.png" width="100%" alt="Overlay presets. Advanced: everything this PC reports. Standard: FPS, GPU, CPU and RAM. Minimal: FPS and 1% low. Cinema: a faint FPS number."></p>
 <p align="center"><img src="assets/readme/yours.png" width="100%" alt="Make it yours. Default theme: grey and white. Adaptive theme: a colour for each group. Your own: any font, any colour. Size, spacing, corners, columns, position and order too."></p>
 <p align="center"><img src="assets/readme/use.png" width="100%" alt="Use it. 1, open it: run Cal-PerfDiag.exe and allow admin rights, which reading frame times needs. 2, play: leave it running, and the overlay shows over windowed and borderless games, even while you use another window. 3, read the report: close the game to see where it stuttered, and why. Ctrl Shift O shows or hides the overlay. Ctrl Shift P moves to the next preset. Ctrl Shift M unlocks the overlay to drag it, or locks it. The overlay is a normal window, but no overlay can promise that every anti-cheat accepts it."></p>
-<p align="center"><img src="assets/readme/rust.png" width="100%" alt="Pure Rust. 100% of the app is Rust, even the renderer. 1 library in the exe, windows-sys. 962 KB for one portable exe. Under 7 MB of RAM and 0.2% of the CPU while it records."></p>
+<p align="center"><img src="assets/readme/rust.png" width="100%" alt="Pure Rust. 100% of the app is Rust, even the renderer. 1 library in the exe, windows-sys. 962 KB for one portable exe. About 7 MB of RAM and 0% of the CPU while it waits for a game."></p>
 <p align="center"><a href="LICENSE"><img src="assets/readme/licence.png" width="100%" alt="Licence: MIT. Copy it, change it and share it, and keep the credit to CalLabsAI in your copy. It comes with no warranty. You use it at your own risk, and the author is not responsible if something breaks on your system."></a></p>

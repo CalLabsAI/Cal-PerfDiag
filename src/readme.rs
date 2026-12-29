@@ -206,8 +206,8 @@ fn rust() -> Canvas {
         ("100%", "of the app is Rust, even the renderer"),
         ("1", "library in the exe, windows-sys"),
         ("962 KB", "for one portable exe"),
-        ("<7 MB", "of RAM while it records"),
-        ("0.2%", "of the CPU while it records"),
+        ("7 MB", "of RAM while it waits for a game"),
+        ("0%", "of the CPU while it waits for a game"),
     ];
     for (i, (big, small)) in facts.into_iter().enumerate() {
         let x = LEFT + i as f32 * WIDE / 5.0;
