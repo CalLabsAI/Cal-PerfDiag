@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<!-- Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty. -->
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Live reading</title>
+  <style>
+    body { margin: 0; padding: 12px; background: #2d2d2d; color: #d8d8d8; font: 12px "Segoe UI", Arial, sans-serif; }
+    .row { display: flex; align-items: center; gap: 12px; }
+    label { width: 84px; text-align: right; color: #a3a5a7; }
+    select { flex: 1; min-width: 0; padding: 5px 6px; border: 1px solid #4a4d50; border-radius: 3px; background: #151617; color: #ffffff; font: inherit; }
+    select:focus-visible { outline: 2px solid #f4f4f4; outline-offset: 1px; }
+    p { margin: 12px 0 0 96px; color: #a3a5a7; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="reading">Reading</label>
+    <select id="reading">
+      <option value="0">FPS</option>
+      <option value="1">1% low</option>
+      <option value="2">0.1% low</option>
+      <option value="3">Frame time</option>
+      <option value="4">GPU use</option>
+      <option value="5">GPU temperature</option>
+      <option value="6">GPU clock</option>
+      <option value="7">GPU power</option>
+      <option value="8">Video memory</option>
+      <option value="9">CPU use</option>
+      <option value="10">Busiest core</option>
+      <option value="11">CPU clock</option>
+      <option value="12">RAM</option>
+      <option value="13">Game RAM</option>
+      <option value="14">Disk</option>
+      <option value="15">Stutters</option>
+      <option value="16">Busiest app</option>
+      <option value="17">Clock</option>
+    </select>
+  </div>
+  <p>The key shows this figure while PerfDiag is running and measuring a game.</p>
+  <script>
+    // The Stream Deck software calls this when the panel opens. Nothing is loaded from elsewhere.
+    function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
+      const about = JSON.parse(actionInfo);
+      const select = document.getElementById("reading");
+      const show = (settings) => { select.value = String((settings && settings.reading) || 0); };
+      show(about.payload && about.payload.settings);
+
+      const socket = new WebSocket("ws://127.0.0.1:" + port);
+      socket.onopen = () => socket.send(JSON.stringify({ event: registerEvent, uuid: uuid }));
+      socket.onmessage = (message) => {
+        const data = JSON.parse(message.data);
+        if (data.event === "didReceiveSettings") {
+          show(data.payload.settings);
+        }
+      };
+      select.onchange = () => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ event: "setSettings", action: about.action, context: uuid, payload: { reading: Number(select.value) } }));
+        }
+      };
+    }
+  </script>
+</body>
+</html>
