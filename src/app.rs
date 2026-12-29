@@ -430,6 +430,7 @@ impl App {
     }
 
     /// Whether the overlay is on but cannot be seen at all, not even inside the game.
+    #[cfg(test)]
     pub fn covered(&self) -> bool {
         self.alone() && self.inside != Inside::Drawing
     }

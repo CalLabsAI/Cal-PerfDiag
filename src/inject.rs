@@ -216,45 +216,53 @@ fn in_folder(top: &Path) -> Option<&'static str> {
     None
 }
 
-fn in_programs() -> Option<&'static str> {
+/// Looks through the programs that are running. Not being able to look is an error, and never "nothing found".
+fn in_programs() -> Result<Option<&'static str>, u32> {
     unsafe {
-        let list = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)).ok()?;
+        let list = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))?;
         let mut p = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..std::mem::zeroed() };
         let mut more = Process32FirstW(list.0, &mut p);
+        if more == 0 {
+            return Err(error());
+        }
         while more != 0 {
             if let Some(found) = guard(&text(&p.szExeFile)) {
-                return Some(found);
+                return Ok(Some(found));
             }
             more = Process32NextW(list.0, &mut p);
         }
-        None
+        Ok(None)
     }
 }
 
-/// Looks through the services and drivers that are running.
-fn in_services() -> Option<&'static str> {
+/// Looks through the services and drivers that are running. Here too, not being able to look is an error.
+fn in_services() -> Result<Option<&'static str>, u32> {
     unsafe {
         let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
         if manager.is_null() {
-            return None;
+            return Err(error());
         }
         let kinds = SERVICE_WIN32 | SERVICE_DRIVER;
         let mut raw: Vec<u64> = vec![0; 32 * 1024];
-        let (mut found, mut need, mut count, mut next) = (None, 0, 0, 0);
+        let found;
+        let (mut need, mut count, mut next) = (0, 0, 0);
         loop {
             let size = (raw.len() * 8) as u32;
             let done = EnumServicesStatusExW(
                 manager, SC_ENUM_PROCESS_INFO, kinds, SERVICE_ACTIVE, raw.as_mut_ptr().cast(), size, &mut need, &mut count,
                 &mut next, ptr::null(),
             );
-            let full = done == 0 && error() == ERROR_MORE_DATA;
+            let code = if done == 0 { error() } else { 0 };
+            let full = code == ERROR_MORE_DATA;
             if done == 0 && !full {
+                found = Err(code);
                 break;
             }
             let list = std::slice::from_raw_parts(raw.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count as usize);
             let name = |p: *const u16| text(std::slice::from_raw_parts(p, (0..).take_while(|&i| *p.add(i) != 0).count()));
-            found = list.iter().find_map(|s| guard(&name(s.lpServiceName)).or_else(|| guard(&name(s.lpDisplayName))));
-            if found.is_some() || !full {
+            let one = list.iter().find_map(|s| guard(&name(s.lpServiceName)).or_else(|| guard(&name(s.lpDisplayName))));
+            if one.is_some() || !full {
+                found = Ok(one);
                 break;
             }
         }
@@ -311,8 +319,9 @@ fn check(pid: u32, exe: &str) -> Result<(), Inside> {
         return Err(Inside::Impossible(Reason::NotBuilt));
     }
     let (game, path) = open(pid, exe, 0).map_err(Inside::Impossible)?;
-    let found = in_programs().or_else(in_services).or_else(|| valve(&path)).or_else(|| in_folder(root(&path)));
-    if let Some(name) = found {
+    let unknown = |code| Inside::Impossible(Reason::Windows(code));
+    let running = in_programs().map_err(unknown)?.or(in_services().map_err(unknown)?);
+    if let Some(name) = running.or_else(|| valve(&path)).or_else(|| in_folder(root(&path))) {
         return Err(Inside::Refused(name));
     }
     let (mut kind, mut own) = (0, 0);
