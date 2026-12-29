@@ -9,7 +9,8 @@ use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
 use crate::capture::{Capture, NEWS, Orders, in_view};
 use crate::record::{self, Entry};
-use crate::{analyse, model, store, view};
+use crate::remote::{self, Remote};
+use crate::{analyse, model, shared, store, view};
 use std::{cell::RefCell, mem, ptr};
 use windows_sys::{
     Win32::{
@@ -56,6 +57,8 @@ struct Shell {
     claimed: bool,
     /// What Windows sends when the taskbar starts again and has forgotten the tray icon.
     taskbar: u32,
+    /// Shows others what the app shows, and brings their commands.
+    remote: Remote,
 }
 
 thread_local!(static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) });
@@ -140,8 +143,9 @@ pub fn run() {
             game: ptr::null_mut(),
             claimed: false,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
+            remote: Remote::new(shared::WINDOW),
         };
-        let taskbar = shell.taskbar;
+        let (taskbar, command) = (shell.taskbar, shell.remote.message);
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
         let style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -155,7 +159,7 @@ pub fn run() {
         }
         with(|s| s.main = hwnd);
         // With admin rights, Windows would hold back these messages from ordinary programs.
-        for msg in [TRAY, SHOW, taskbar] {
+        for msg in [TRAY, SHOW, taskbar, command] {
             ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, ptr::null_mut());
         }
         // The scaling is only known once the window is on its screen.
@@ -185,6 +189,7 @@ pub fn run() {
             SetWinEventHook(event, event, ptr::null_mut(), Some(on_switch), 0, 0, WINEVENT_OUTOFCONTEXT);
         }
         with(|s| s.capture = Some(Capture::start(sessions_folder(), orders(&s.app), hwnd)));
+        with(|s| s.remote.tell(&s.app));
 
         let mut msg: MSG = mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -344,6 +349,7 @@ fn hear(hwnd: HWND) {
 /// Does what the app asked for, then saves if something changed.
 fn settle() {
     let taken = with(|s| {
+        s.remote.tell(&s.app);
         if s.app.wants.orders || s.app.wants.record.is_some() {
             let orders = orders(&s.app);
             if let Some(c) = &s.capture {
@@ -429,6 +435,19 @@ fn unhide(hwnd: HWND) {
         SetForegroundWindow(hwnd);
     }
     tray(hwnd, false);
+}
+
+/// Opens the window for another program. Windows may not let it take the keyboard from a game,
+/// so then it is at least put in front of the other windows.
+fn come_up(hwnd: HWND) {
+    unhide(hwnd);
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                SetWindowPos(hwnd, place, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
 }
 
 fn tray_menu(hwnd: HWND) {
@@ -871,8 +890,18 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 return 0;
             }
+            // Any program can send this, so it is only taken for what is in `Command`.
+            _ if with(|s| s.remote.message) == Some(msg) => {
+                if with(|s| remote::obey(&mut s.app, wp)) == Some(true) {
+                    come_up(hwnd);
+                }
+                save();
+                settle();
+                return 0;
+            }
             WM_DESTROY => {
                 tray(hwnd, false);
+                with(|s| s.remote.close());
                 save();
                 // Closing capture waits for the recording to be saved.
                 drop(with(|s| s.capture.take()));
@@ -932,9 +961,80 @@ unsafe extern "system" fn over_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+/// Runs the real window procedure on a window that is never shown, for tests of what other
+/// programs send. It has a class of its own, so it is not mistaken for a running copy of the app.
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    thread_local!(static COMMANDS: RefCell<Vec<usize>> = const { RefCell::new(vec![]) });
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if with(|s| s.remote.message) == Some(msg) {
+            COMMANDS.with(|c| c.borrow_mut().push(wp));
+            if wp == shared::Command::Open as usize {
+                return 0; // It would come up in front of whoever is at the PC.
+            }
+        }
+        unsafe { main_proc(hwnd, msg, wp, lp) }
+    }
+
+    pub fn open(class: &str, app: App) -> HWND {
+        let name = shared::wide(class);
+        unsafe {
+            let mut c: WNDCLASSEXW = mem::zeroed();
+            c.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            c.hInstance = GetModuleHandleW(ptr::null());
+            c.lpfnWndProc = Some(proc);
+            c.lpszClassName = name.as_ptr();
+            RegisterClassExW(&c);
+            let hwnd = CreateWindowExW(
+                0, name.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1,
+                ptr::null_mut(), ptr::null_mut(), c.hInstance, ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let shell = Shell {
+                saved: app.saved_text(), app, main: hwnd, over: ptr::null_mut(), grab: None, tracking: false, capture: None,
+                sessions: vec![], game: ptr::null_mut(), claimed: false, taskbar: 0, remote: Remote::new(class),
+            };
+            SHELL.with(|s| *s.borrow_mut() = Some(shell));
+            settle();
+            hwnd
+        }
+    }
+
+    /// Changes the state, as news or a click would.
+    pub fn change<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        let done = with(|s| f(&mut s.app)).unwrap();
+        settle();
+        done
+    }
+
+    /// Handles the messages that are waiting. Returns the commands that came in since the last time.
+    pub fn pump() -> Vec<usize> {
+        unsafe {
+            let mut msg: MSG = mem::zeroed();
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        COMMANDS.with(|c| mem::take(&mut *c.borrow_mut()))
+    }
+
+    pub fn close(hwnd: HWND) {
+        unsafe { DestroyWindow(hwnd) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plugin_looks_for_the_right_window() {
+        let own = unsafe { std::slice::from_raw_parts(MAIN, shared::WINDOW.len() + 1) };
+        assert_eq!(own, shared::wide(shared::WINDOW));
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

@@ -16,8 +16,13 @@ mod paint;
 #[cfg(test)]
 mod readme;
 mod record;
+mod remote;
 mod sensors;
+#[allow(dead_code)] // The plugin uses the rest.
+mod shared;
 mod store;
+#[cfg(test)]
+mod streamdeck;
 mod trace;
 mod view;
 mod win;
