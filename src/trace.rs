@@ -1,6 +1,6 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
-//! Frame times from Windows' own graphics events. The game is never opened or changed:
+//! Frame times from Windows' own graphics events. The game is never opened or changed for this:
 //! Windows writes these events itself, and this only listens.
 use std::{
     mem, ptr,

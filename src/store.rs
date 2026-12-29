@@ -19,7 +19,7 @@ pub fn to_text(o: &Options) -> String {
     for k in &o.keys {
         let _ = write!(s, "{} {} ", k.mods, k.key);
     }
-    for (key, names) in [("ignored", &o.ignored), ("allowed", &o.allowed)] {
+    for (key, names) in [("ignored", &o.ignored), ("allowed", &o.allowed), ("hooked", &o.hooked)] {
         names.iter().for_each(|n| s += &format!("\n{key}={n}"));
     }
     if let Some((x, y)) = o.at {
@@ -110,6 +110,7 @@ pub fn from_text(text: &str) -> Options {
             "height" => o.height = number.unwrap_or(660).clamp(300, 4000) as u16,
             "ignored" if o.ignored.len() < 200 && !value.is_empty() => o.ignored.push(value.into()),
             "allowed" if o.allowed.len() < 200 && !value.is_empty() => o.allowed.push(value.into()),
+            "hooked" if o.hooked.len() < 200 && !value.is_empty() => o.hooked.push(value.into()),
             "at" => {
                 if let [x, y] = list(value)[..] {
                     o.at = Some((x, y));
@@ -189,6 +190,7 @@ mod tests {
         let mut o = Options { show: false, tray: false, theme: 2, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
         o.keys[1] = Shortcut { mods: 3, key: 0x71 };
         (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
+        o.hooked = vec!["old game.exe".into(), "other=1.exe".into()];
         o.presets[0].cfg.reorder(18, 0);
         let font = Font::Installed(Family::new("Segoe UI Black").unwrap());
         o.presets[2].cfg.font = Font::Dots;

@@ -3,6 +3,7 @@
 //! Draws every screen, and records where each control is.
 use crate::app::*;
 use crate::font::{self, Face};
+use crate::inject::Inside;
 use crate::model::*;
 use crate::overlay::Plan;
 use crate::paint::{Canvas, LOGO, Rect};
@@ -103,6 +104,7 @@ pub fn draw(app: &App, c: &mut Canvas) -> Frame {
         Screen::Details => v.details(y),
         Screen::Sessions => v.sessions(y),
         Screen::Overlay => v.overlay(y),
+        Screen::Whole => v.whole(y),
         Screen::Settings => v.settings(y),
         Screen::Ignored => v.ignored(y),
         _ => v.editor(y),
@@ -325,8 +327,15 @@ impl View<'_> {
         } else {
             self.say_right(RIGHT, y + 9.5, "Not recording", ink.muted);
         }
-        if self.app.covered() {
-            self.say(LEFT, y + 32.0, "Overlay hidden. Set the game to borderless.", ink.muted);
+        if self.app.alone() {
+            let note = match self.app.inside {
+                Inside::Ready if !self.app.hooked() => "Overlay hidden by this game. See what can be done",
+                Inside::Ready | Inside::Loading => "Loading the overlay into this game",
+                Inside::Drawing => "The overlay is drawn inside this game",
+                _ => "Overlay hidden. Set the game to borderless",
+            };
+            let x = self.word(Act::Go(Screen::Whole), LEFT, y + 32.0, note, ink.muted);
+            self.arrow(x + 12.0, y + 32.0, false, ink.muted);
         }
         let fps = &live.values[0];
         self.big(104.0, LEFT, y + 88.0, fps);
@@ -617,12 +626,23 @@ impl View<'_> {
     fn overlay(&mut self, y: f32) {
         let ink = self.ink;
         let blocked = self.app.blocked().filter(|_| self.app.opts.show);
-        let name = match blocked {
-            Some(guard) => &format!("Off, as {guard} may object. Show anyway?"),
-            None if self.app.covered() => "On, but this game needs borderless mode",
-            None => "Show overlay in games",
-        };
-        self.toggle(Act::Show, Rect::new(LEFT, y, WIDE, 30.0), name, self.app.opts.show && blocked.is_none());
+        if self.app.alone() {
+            let name = match self.app.inside {
+                Inside::Drawing => "On, and drawn inside this game",
+                Inside::Ready | Inside::Loading if self.app.hooked() => "On, and loading into this game",
+                Inside::Ready => "On, but this game hides it. See what can be done",
+                _ => "On, but this game needs borderless mode",
+            };
+            let x = self.word(Act::Go(Screen::Whole), LEFT, y + 15.0, name, ink.text);
+            self.arrow(x + 12.0, y + 15.0, false, ink.text);
+            self.toggle(Act::Show, Rect::new(RIGHT - 34.0, y, 34.0, 30.0), "", true);
+        } else {
+            let name = match blocked {
+                Some(guard) => &format!("Off, as {guard} may object. Show anyway?"),
+                None => "Show overlay in games",
+            };
+            self.toggle(Act::Show, Rect::new(LEFT, y, WIDE, 30.0), name, self.app.opts.show && blocked.is_none());
+        }
         self.preview(y + 40.0);
 
         let presets = &self.app.opts.presets;
@@ -653,6 +673,63 @@ impl View<'_> {
         self.slide_row(LEFT, RIGHT, y + 80.0, "Visibility", Slide::Seen, "%");
         let x = self.button(Act::Edit, "Edit font, colours and layout");
         self.word(Act::New, x + 20.0, self.end - BUTTON / 2.0, "New preset", ink.muted);
+    }
+
+    /// What can be done when the game has the whole screen to itself.
+    fn whole(&mut self, y: f32) {
+        let ink = self.ink;
+        let part = |v: &mut Self, y: &mut f32, head: &str, lines: &[(&str, u32)]| {
+            v.say(LEFT, *y, head, ink.text);
+            for (line, shade) in lines {
+                *y += 20.0;
+                v.say(LEFT, *y, line, *shade);
+            }
+            *y += 40.0;
+        };
+        let mut at = y + 9.5;
+        if !self.app.alone() {
+            part(self, &mut at, "Nothing to do", &[("No game is hiding the overlay right now.", ink.muted)]);
+            return;
+        }
+        part(self, &mut at, "Exclusive fullscreen", &[
+            ("This game has the whole screen to itself, so Windows shows no", ink.muted),
+            ("other window over it, and that includes the overlay.", ink.muted),
+        ]);
+        part(self, &mut at, "Best: set the game to borderless", &[
+            ("It is in the video settings of most games, often called borderless", ink.muted),
+            ("window or fullscreen window. Nothing touches the game that way.", ink.muted),
+        ]);
+        let hooked = self.app.hooked();
+        let title = if hooked { "Drawn inside the game" } else { "Or: load the overlay into the game" };
+        match &self.app.inside {
+            Inside::Refused(guard) => part(self, &mut at, "Not possible: loading it into the game", &[
+                (&format!("Found: {guard}."), ink.text),
+                ("An anti-cheat can ban players for anything loaded into a game,", ink.muted),
+                ("so PerfDiag never does that next to one.", ink.muted),
+            ]),
+            Inside::Impossible(why) => {
+                part(self, &mut at, "Not possible: loading it into the game", &[(&why.text(), ink.muted)]);
+            }
+            Inside::Checking => part(self, &mut at, title, &[("Checking this game for an anti-cheat.", ink.muted)]),
+            Inside::Drawing => part(self, &mut at, title, &[("It works in this game.", ink.muted)]),
+            Inside::Loading => part(self, &mut at, title, &[("It shows once you are back in the game.", ink.muted)]),
+            Inside::Ready => part(self, &mut at, title, &[
+                ("PerfDiag then loads a small DLL into this game, which draws the", ink.muted),
+                ("overlay on its frames. It stays loaded until the game closes.", ink.muted),
+                ("No anti-cheat was found, but that is no promise.", ink.muted),
+            ]),
+        }
+        if hooked || self.app.inside == Inside::Ready {
+            part(self, &mut at, "Online games may ban you for it", &[
+                ("Many of them do not allow anything to be loaded into the game.", ink.muted),
+                ("Only use this in games that you play alone.", ink.hot),
+            ]);
+        }
+        if hooked {
+            self.button(Act::Hook, "Stop using it in this game");
+        } else if self.app.inside == Inside::Ready {
+            self.button(Act::Hook, "Load it into this game");
+        }
     }
 
     fn toggle(&mut self, act: Act, r: Rect, name: &str, on: bool) {

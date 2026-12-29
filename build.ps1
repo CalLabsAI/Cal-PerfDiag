@@ -9,7 +9,15 @@ $tools = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-gnu\bi
 if (Test-Path $tools) { $env:PATH = "$tools;$env:PATH" }
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cal-build' }
 Push-Location $PSScriptRoot
-try { cargo @Command } finally { Pop-Location }
+try {
+    # The DLL that draws inside games goes into the exe, so it is built first.
+    if ($Command[0] -in 'build', 'test', 'run' -and $Command -notcontains 'perfdiag-hook') {
+        cargo build --release --package perfdiag-hook
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $env:CAL_HOOK_DLL = "$env:CARGO_TARGET_DIR\release\perfdiag_hook.dll"
+    }
+    cargo @Command
+} finally { Pop-Location }
 if ($LASTEXITCODE -eq 0 -and $Command[0] -eq 'build' -and $Command -contains '--release') {
     New-Item -ItemType Directory -Force "$PSScriptRoot\dist" | Out-Null
     Copy-Item "$env:CARGO_TARGET_DIR\release\Cal-PerfDiag.exe" "$PSScriptRoot\dist\" -Force

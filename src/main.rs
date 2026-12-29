@@ -8,6 +8,7 @@ mod app;
 mod capture;
 mod font;
 mod fonts;
+mod inject;
 mod model;
 mod overlay;
 mod paint;

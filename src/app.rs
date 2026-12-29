@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! State and behaviour. Nothing here knows about Windows or pixels.
 use crate::model::{Live, *};
+use crate::inject::Inside;
 use crate::paint::Rect;
 use crate::{font, fonts, store};
 
@@ -13,6 +14,8 @@ pub enum Screen {
     /// The list of past reports.
     Sessions,
     Overlay,
+    /// What can be done when the game has the whole screen to itself.
+    Whole,
     Readings,
     Text,
     Colours,
@@ -31,6 +34,7 @@ impl Screen {
         match self {
             Details | Sessions => Report,
             Ignored => Settings,
+            Whole => Overlay,
             s if s.editing() => Overlay,
             s => s,
         }
@@ -109,6 +113,8 @@ pub enum Act {
     Unignore(u16),
     Why(Cause),
     Show,
+    /// Allows the overlay inside this game, or stops it.
+    Hook,
     Auto,
     Tray,
     Preset(u16),
@@ -207,6 +213,8 @@ pub struct Options {
     pub ignored: Vec<String>,
     /// Games where the overlay may show although a strict anti-cheat is running.
     pub allowed: Vec<String>,
+    /// Games that the overlay may be loaded into.
+    pub hooked: Vec<String>,
 }
 
 impl Default for Options {
@@ -225,6 +233,7 @@ impl Default for Options {
             height: HEIGHT as u16,
             ignored: vec![],
             allowed: vec![],
+            hooked: vec![],
         }
     }
 }
@@ -309,6 +318,8 @@ pub struct App {
     pub caret: usize,
     /// Unlocked for dragging over a game.
     pub unlocked: bool,
+    /// How it stands with the overlay inside the game.
+    pub inside: Inside,
     pub wants: Wants,
     before: Option<(Vec<Preset>, usize)>,
     grab: (f32, f32),
@@ -345,6 +356,7 @@ impl App {
             mix: [0; 3],
             caret: 0,
             unlocked: false,
+            inside: Inside::default(),
             wants: Wants::default(),
             before: None,
             grab: (0.0, 0.0),
@@ -412,9 +424,19 @@ impl App {
         at.filter(|_| self.live.game.is_empty()).map(|i| i as u16)
     }
 
-    /// Whether the overlay is on but cannot be seen, because the game has the screen to itself.
-    pub fn covered(&self) -> bool {
+    /// Whether the overlay is on, but its window cannot be seen because the game has the screen to itself.
+    pub fn alone(&self) -> bool {
         self.opts.show && self.live.exclusive && !self.live.game.is_empty() && self.blocked().is_none()
+    }
+
+    /// Whether the overlay is on but cannot be seen at all, not even inside the game.
+    pub fn covered(&self) -> bool {
+        self.alone() && self.inside != Inside::Drawing
+    }
+
+    /// Whether the user allowed loading the overlay into this game.
+    pub fn hooked(&self) -> bool {
+        self.opts.hooked.contains(&self.live.exe)
     }
 
     /// Whether the overlay belongs on screen right now.
@@ -666,6 +688,16 @@ impl App {
                 self.wants.overlay = true;
                 self.wants.keys = true;
             }
+            Act::Hook if self.hooked() => {
+                self.opts.hooked.retain(|e| *e != self.live.exe);
+                self.wants.overlay = true;
+            }
+            // Only a check that found nothing makes this possible.
+            Act::Hook if self.inside == Inside::Ready && !self.live.exe.is_empty() => {
+                self.opts.hooked.push(self.live.exe.clone());
+                self.wants.overlay = true;
+            }
+            Act::Hook => {}
             Act::Auto => {
                 self.opts.auto = !self.opts.auto;
                 self.wants.orders = true;

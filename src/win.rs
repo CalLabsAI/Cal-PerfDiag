@@ -3,11 +3,13 @@
 //! The only part that talks to Windows: the main window, the overlay window and shortcuts.
 //!
 //! The overlay is an ordinary layered window that lets clicks through. Nothing here opens,
-//! reads or hooks another program, and no input is simulated.
+//! reads or hooks another program, and no input is simulated. The one exception is in `inject.rs`:
+//! it can load the overlay into a game that has the whole screen to itself, if the user allows that.
 use crate::app::{Act, App, HEIGHT, Key, Screen, Shortcut, WIDTH};
 use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
 use crate::capture::{Capture, NEWS, Orders};
+use crate::inject::{Hook, Picture, shared::place};
 use crate::record::{self, Entry};
 use crate::{analyse, model, store, view};
 use std::{cell::RefCell, mem, ptr};
@@ -51,6 +53,8 @@ struct Shell {
     sessions: Vec<Entry>,
     /// The game's window, or null.
     game: HWND,
+    /// The overlay inside a game that has the screen to itself.
+    hook: Hook,
     /// Whether the overlay's own shortcuts are claimed.
     claimed: bool,
     /// What Windows sends when the taskbar starts again and has forgotten the tray icon.
@@ -137,6 +141,7 @@ pub fn run() {
             capture: None,
             sessions: vec![],
             game: ptr::null_mut(),
+            hook: Hook::default(),
             claimed: false,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
@@ -226,11 +231,6 @@ fn stage(game: HWND, main: HWND) -> RECT {
         let r = RECT { left: at.x, top: at.y, right: at.x + r.right, bottom: at.y + r.bottom };
         room(r, screen(game).rcMonitor)
     }
-}
-
-/// Where the overlay starts on one axis. `percent` goes from one end of the room to the other.
-fn place(low: i32, high: i32, size: i32, margin: i32, percent: i32) -> i32 {
-    low + margin + (high - low - 2 * margin - size).max(0) * percent / 100
 }
 
 fn system_light() -> bool {
@@ -508,8 +508,14 @@ fn update_overlay() {
         }
         Some((c, alpha as u8, cfg.x as i32, cfg.y as i32, s.app.unlocked))
     });
+    let drawn = drawn.flatten();
+    let inside = with(|s| {
+        let margin = (MARGIN * k) as i32;
+        let picture = drawn.as_ref().map(|d| Picture { px: &d.0.px, w: d.0.w, h: d.0.h, alpha: d.1, x: d.2, y: d.3, margin });
+        s.hook.update(&mut s.app, s.game, picture)
+    });
     unsafe {
-        let Some((c, alpha, x, y, unlocked)) = drawn.flatten() else {
+        let Some((c, alpha, x, y, unlocked)) = drawn.filter(|_| inside != Some(true)) else {
             if !over.is_null() {
                 with(|s| s.over = ptr::null_mut());
                 DestroyWindow(over);
@@ -808,6 +814,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 save();
                 // Closing capture waits for the recording to be saved.
                 drop(with(|s| s.capture.take()));
+                with(|s| s.hook.stop());
                 let over = with(|s| mem::replace(&mut s.over, ptr::null_mut()));
                 if let Some(over) = over.filter(|o| !o.is_null()) {
                     DestroyWindow(over);
