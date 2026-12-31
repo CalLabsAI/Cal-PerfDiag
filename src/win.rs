@@ -12,13 +12,18 @@ use crate::capture::{Capture, NEWS, Orders, in_view};
 use crate::inject::{Hook, Picture, shared::place};
 use crate::record::{self, Entry};
 use crate::remote::{self, Remote};
+use crate::update::{self, Update};
 use crate::{analyse, model, shared, store, view};
-use std::{cell::RefCell, mem, ptr};
+use std::{
+    cell::RefCell,
+    mem, ptr,
+    sync::{Arc, Mutex, PoisonError},
+};
 use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetWindowsDirectoryW, Threading::*},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook},
             Controls::WM_MOUSELEAVE,
@@ -41,7 +46,10 @@ const TRAY: u32 = NEWS + 1;
 /// Brings the window back. A second copy of the app sends it to the first.
 const SHOW: u32 = NEWS + 2;
 /// Really closes the app, whatever the setting says.
-const QUIT: u32 = NEWS + 3;
+const QUIT: u32 = shared::QUIT;
+const _: () = assert!(QUIT == NEWS + 3);
+/// GitHub answered, or did not.
+const ASKED: u32 = NEWS + 4;
 
 struct Shell {
     app: App,
@@ -63,6 +71,8 @@ struct Shell {
     taskbar: u32,
     /// Shows others what the app shows, and brings their commands.
     remote: Remote,
+    /// What GitHub said, until the window takes it in.
+    asked: Arc<Mutex<Option<Update>>>,
 }
 
 thread_local!(static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) });
@@ -149,6 +159,7 @@ pub fn run() {
             claimed: false,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             remote: Remote::new(shared::WINDOW),
+            asked: Arc::default(),
         };
         let (taskbar, command) = (shell.taskbar, shell.remote.message);
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
@@ -318,6 +329,33 @@ fn export() {
     }
 }
 
+/// Asks GitHub for the newest version on a thread of its own, so the window stays quick.
+fn look_for_update(hwnd: HWND) {
+    let Some(asked) = with(|s| s.asked.clone()) else { return };
+    let window = hwnd as usize;
+    std::thread::spawn(move || {
+        let found = update::look();
+        *asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+        unsafe { PostMessageW(window as HWND, ASKED, 0, 0) };
+    });
+}
+
+/// Shows the newest release in the browser. The desktop opens it, because a browser started from
+/// here would have admin rights too.
+fn show_release() {
+    let page: Vec<u16> = update::PAGE.encode_utf16().chain([0]).collect();
+    let mut file = [0u16; 300];
+    unsafe {
+        // The whole path, so that no other explorer.exe can be started with admin rights.
+        let n = GetWindowsDirectoryW(file.as_mut_ptr(), 260) as usize;
+        if n == 0 || n > 260 {
+            return;
+        }
+        file[n..].iter_mut().zip("\\explorer.exe".encode_utf16()).for_each(|(to, c)| *to = c);
+        ShellExecuteW(ptr::null_mut(), ptr::null(), file.as_ptr(), page.as_ptr(), ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
 /// Takes in what capture found out.
 fn hear(hwnd: HWND) {
     let Some(Some(news)) = with(|s| s.capture.as_ref().and_then(Capture::news)) else { return };
@@ -364,6 +402,12 @@ fn settle() {
     let Some((wants, main)) = taken else { return };
     if wants.export {
         export();
+    }
+    if wants.look {
+        look_for_update(main);
+    }
+    if wants.page {
+        show_release();
     }
     unsafe {
         if wants.keys {
@@ -874,6 +918,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 hide(hwnd);
                 return 0;
             }
+            ASKED => {
+                with(|s| {
+                    let found = s.asked.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    if let Some(found) = found {
+                        s.app.update = found;
+                        s.app.wants.draw = true;
+                    }
+                });
+                settle();
+                return 0;
+            }
             SHOW => {
                 unhide(hwnd);
                 return 0;
@@ -1004,6 +1059,7 @@ pub mod testing {
                 saved: app.saved_text(), app, main: hwnd, over: ptr::null_mut(), grab: None, tracking: false, capture: None,
                 sessions: vec![], game: ptr::null_mut(), hook: Hook::default(), claimed: false,
                 taskbar: 0, remote: Remote::new(class),
+                asked: Arc::default(),
             };
             SHELL.with(|s| *s.borrow_mut() = Some(shell));
             settle();

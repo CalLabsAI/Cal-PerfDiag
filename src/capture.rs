@@ -3,13 +3,14 @@
 //! Finds the game, measures it and records it, on its own thread. The window only gets told
 //! when there is something new, and capture never waits for it.
 use crate::analyse::{SHORTEST, Spotter, size};
+use crate::boost::{self, Boost};
 use crate::font;
 use crate::loading;
 use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
 use crate::name::{self, Name};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
-use crate::trace::{self, Present, Refused, Trace};
+use crate::trace::{self, Mark, Present, Refused, Trace};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -469,6 +470,21 @@ fn describe(live: &mut Live, r: &Reading, game: Option<&Usage>, busiest: Option<
     live.rows[3] = ["RAM".into(), or(&v[12]), of(r.ram_size)];
 }
 
+/// Shows which upscaler and frame generation were found, and from how many frames the others were made.
+fn describe_boost(live: &mut Live, b: &boost::Found) {
+    let or = |s: &String| if s.is_empty() { "None found".into() } else { s.clone() };
+    let loaded = |s: &String| if s.is_empty() { String::new() } else { "loaded by the game".to_string() };
+    let fps = live.values[0].parse::<f32>().unwrap_or(0.0);
+    let from = match b.times {
+        Some(t) if t > 1.0 && fps > 0.0 => format!("from {:.0} FPS", fps / t),
+        Some(_) => String::new(),
+        None => loaded(&b.maker),
+    };
+    live.rows[5] = ["Upscaling".into(), or(&b.upscaler), loaded(&b.upscaler)];
+    live.rows[6] = ["Frame gen".into(), or(&b.maker), from];
+    (live.values[19], live.values[20]) = (b.upscaler.clone(), b.maker.clone());
+}
+
 /// A recording in progress, with its own clock because it can start in the middle of a game.
 struct Tape {
     writer: Writer,
@@ -476,6 +492,19 @@ struct Tape {
     start: f64,
     clock: f64,
     flushed: f64,
+    /// Every mix of upscaling and frame generation so far, and how often it was seen.
+    boosts: Vec<(boost::Found, u32)>,
+}
+
+impl Tape {
+    fn boost(&mut self, now: boost::Found) {
+        // The exact number of frames always differs a little.
+        let now = boost::Found { times: None, ..now };
+        match self.boosts.iter_mut().find(|b| b.0 == now) {
+            Some(b) => b.1 += 1,
+            None => self.boosts.push((now, 1)),
+        }
+    }
 }
 
 struct Game {
@@ -484,6 +513,7 @@ struct Game {
     exe: String,
     name: Name,
     play: Play,
+    boost: Boost,
     sensors: Sensors,
     programs: Programs,
     reading: Reading,
@@ -563,7 +593,7 @@ impl<'a> Worker<'a> {
 
     fn run(mut self) {
         let mut trace = Trace::start();
-        let mut frames: Vec<Present> = vec![];
+        let (mut frames, mut marks): (Vec<Present>, Vec<Mark>) = (vec![], vec![]);
         let mut looked = trace::counter();
         loop {
             let running = match &trace {
@@ -581,10 +611,10 @@ impl<'a> Worker<'a> {
             };
             let time = if self.game.is_some() { 250 } else { 500 };
             let Some(orders) = self.wait(Duration::from_millis(time)) else { break };
-            let alive = running.take(&mut frames);
+            let alive = running.take(&mut frames, &mut marks);
             let now = trace::counter();
             if self.game.is_some() {
-                self.step(&frames, now, &orders);
+                self.step(&frames, &marks, now, &orders);
             } else {
                 let seconds = (now - looked) as f32 / self.freq as f32;
                 self.search(&frames, seconds, &orders);
@@ -663,6 +693,7 @@ impl<'a> Worker<'a> {
         let mut game = Game {
             pid: front.pid,
             window: front.window,
+            boost: Boost::new(&name.path),
             name,
             exe,
             play: Play::new(self.freq, orders.sensitivity),
@@ -682,7 +713,7 @@ impl<'a> Worker<'a> {
         self.game = Some(game);
     }
 
-    fn step(&mut self, frames: &[Present], now: i64, orders: &Orders) {
+    fn step(&mut self, frames: &[Present], marks: &[Mark], now: i64, orders: &Orders) {
         let Some(g) = &mut self.game else { return };
         let front = front();
         let active = front.pid == g.pid;
@@ -699,8 +730,11 @@ impl<'a> Worker<'a> {
                     t.writer.encoder.frame(micros);
                 }
             });
+            let shown = frames.iter().filter(|f| f.pid == g.pid && Some(f.chain) == g.play.chain).count();
+            g.boost.count(g.pid, shown, marks);
             g.reading = g.sensors.read();
         } else {
+            g.boost.pause();
             g.play.last = None; // Nothing is measured while the game is out of view.
         }
         let at = |t: &Tape| (t.clock + g.play.waiting(now)) as f32;
@@ -715,6 +749,10 @@ impl<'a> Worker<'a> {
                 t.writer.encoder.look(at(t), game.ram, &scan.busy);
             }
             g.scan = Some(scan);
+            g.boost.look(g.pid);
+            if let Some(t) = g.tape.as_mut().filter(|_| active && !g.play.loading) {
+                t.boost(g.boost.found());
+            }
             // A different game may have been started while this one is still open.
             let other = !active && self.finder.look(frames, front, 0.25) && another_game(&mut self.passed, front.pid, orders);
             let ignored = !is_game(&g.exe, &orders.ignored);
@@ -774,6 +812,7 @@ impl<'a> Worker<'a> {
         let time = record::time_of_day(&record::local(record::now()));
         describe(&mut live, &g.reading, scan.and_then(|s| s.game.as_ref()), scan.and_then(|s| s.busy.first()), time);
         g.play.fill(&mut live, now);
+        describe_boost(&mut live, &g.boost.found());
         live
     }
 
@@ -792,7 +831,7 @@ fn tape(folder: &Path, name: &str) -> Option<Tape> {
         start += 1;
         w
     })?;
-    Some(Tape { writer, start: 0.0, clock: 0.0, flushed: 0.0 })
+    Some(Tape { writer, start: 0.0, clock: 0.0, flushed: 0.0, boosts: vec![] })
 }
 
 /// A recording longer than this is always kept, in case it was taken for loading by mistake.
@@ -807,6 +846,9 @@ fn finish(mut t: Tape, loading: &[(f32, f32)]) -> bool {
         return false;
     }
     t.writer.encoder.loading(loading);
+    if let Some((most, _)) = t.boosts.iter().max_by_key(|b| b.1) {
+        t.writer.encoder.boost(&most.upscaler, &most.maker);
+    }
     // When this fails the earlier parts are still on disk.
     let _ = t.writer.flush();
     true
@@ -991,6 +1033,32 @@ mod tests {
         describe(&mut live, &r, None, None, "8:14 pm".into());
         assert_eq!([&live.values[4], &live.values[5], &live.values[8], &live.values[13]], ["95%", "", "", ""]);
         assert_eq!(live.rows[2], ["Video memory", "n/a", ""]);
+    }
+
+    #[test]
+    fn upscaling_and_frame_generation_are_shown_and_recorded() {
+        let found = |up: &str, maker: &str, times| boost::Found { upscaler: up.into(), maker: maker.into(), times };
+        let mut live = Live::default();
+        live.values[0] = "144".into();
+        describe_boost(&mut live, &found("DLSS", "DLSS 2x", Some(2.0)));
+        assert_eq!(live.rows[5], ["Upscaling", "DLSS", "loaded by the game"]);
+        assert_eq!(live.rows[6], ["Frame gen", "DLSS 2x", "from 72 FPS"]);
+        assert_eq!(live.values[19..], ["DLSS", "DLSS 2x"]);
+        describe_boost(&mut live, &found("", "Off", Some(1.0)));
+        assert_eq!((&live.rows[5][1..], &live.rows[6][1..]), (&["None found".into(), String::new()][..], &["Off".into(), String::new()][..]));
+        describe_boost(&mut live, &found("", "DLSS", None));
+        assert_eq!(live.rows[6][1..], ["DLSS", "loaded by the game"]);
+
+        let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-boost", std::process::id()));
+        let _ = std::fs::remove_dir_all(&f);
+        let mut t = Tape { clock: 300.0, ..tape(&f, "A").unwrap() };
+        for (maker, times) in [("Off", 1.0), ("DLSS 2x", 2.0), ("DLSS 2x", 2.1)] {
+            t.boost(found("DLSS", maker, Some(times)));
+        }
+        assert!(finish(t, &[]));
+        let rec = record::decode(&std::fs::read(&record::list(&f, 1)[0].path).unwrap()).unwrap();
+        assert_eq!(rec.boost, ["DLSS", "DLSS 2x"], "what it ran with most of the time");
+        std::fs::remove_dir_all(&f).unwrap();
     }
 
     #[test]

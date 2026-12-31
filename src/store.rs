@@ -31,9 +31,12 @@ pub fn to_text(o: &Options) -> String {
             "\npreset={} {} {} {} {} {} {} {} {} {}",
             c.on, n(c.font == Font::Plain), n(c.labels), c.cols, c.size, c.gap, c.back, c.seen, c.x, c.y
         );
-        c.order.iter().for_each(|v| s += &format!(" {v}"));
+        // Older versions only know the first readings, and must still be able to read this line.
+        c.order.iter().filter(|v| (**v as usize) < FIRST_READINGS).for_each(|v| s += &format!(" {v}"));
         c.colours.iter().for_each(|v| s += &format!(" {v}"));
         let _ = write!(s, " {name}\nstyle={} {} {} {}", n(c.bold), n(c.outline), c.pad, c.round);
+        let _ = write!(s, "\nreadings={}", c.on);
+        c.order.iter().for_each(|v| s += &format!(" {v}"));
         if let Font::Installed(f) = c.font {
             let _ = write!(s, "\nfont={}", f.name());
         }
@@ -45,23 +48,32 @@ fn list<T: FromStr>(s: &str) -> Vec<T> {
     s.split_whitespace().map_while(|v| v.parse().ok()).collect()
 }
 
+/// The order in a file, if it has every reading once.
+fn order(v: &[u32]) -> Option<[u8; READINGS]> {
+    let order: [u8; READINGS] = std::array::from_fn(|k| v.get(k).map_or(255, |v| (*v).min(255) as u8));
+    let mut sorted = order;
+    sorted.sort();
+    (v.len() == READINGS && sorted.iter().enumerate().all(|(i, &o)| i == o as usize)).then_some(order)
+}
+
 fn preset(line: &str, i: usize) -> Option<Preset> {
-    const NUMBERS: usize = 10 + READINGS + 7;
+    const NUMBERS: usize = 10 + FIRST_READINGS + 7;
     let mut parts = line.splitn(NUMBERS + 1, ' ');
     let v: Vec<u32> = parts.by_ref().take(NUMBERS).map_while(|v| v.parse().ok()).collect();
     if v.len() != NUMBERS {
         return None;
     }
-    let mut order: [u8; READINGS] = std::array::from_fn(|k| v[10 + k].min(255) as u8);
-    let mut sorted = order;
-    sorted.sort();
-    if sorted != built_in(1).order {
-        order = built_in(1).order;
-    }
+    // The newer readings join at the end, but above a graph that is there.
+    let mut all = v[10..10 + FIRST_READINGS].to_vec();
+    let end = all.len() - usize::from(all.last() == Some(&u32::from(GRAPH)));
+    all.splice(end..end, FIRST_READINGS as u32..READINGS as u32);
+    // Who had every reading on also wants the newer ones. A line of its own says if not.
+    let known = (1 << FIRST_READINGS) - 1;
+    let on = if v[0] & known == known { (1 << READINGS) - 1 } else { v[0] & known };
     let part = |k: usize, min: u32, max: u32| v[k].clamp(min, max) as u8;
     let cfg = Cfg {
-        order,
-        on: v[0] & ((1 << READINGS) - 1),
+        order: order(&all).unwrap_or_else(usual_order),
+        on,
         font: if v[1] == 1 { Font::Plain } else { Font::Dots },
         bold: false,
         outline: false,
@@ -76,7 +88,7 @@ fn preset(line: &str, i: usize) -> Option<Preset> {
         seen: part(7, 5, 100),
         x: part(8, 0, 100),
         y: part(9, 0, 100),
-        colours: std::array::from_fn(|k| v[10 + READINGS + k] & 0xffffff),
+        colours: std::array::from_fn(|k| v[10 + FIRST_READINGS + k] & 0xffffff),
     };
     let name: String = match BUILT_IN.get(i) {
         Some((name, _)) => (*name).into(),
@@ -142,6 +154,13 @@ pub fn from_text(text: &str) -> Options {
                     (c.bold, c.outline, c.pad, c.round) = (bold == 1, outline == 1, pad.min(24), round.min(20));
                 }
             }
+            "readings" => {
+                if let (Some(i), Some((&on, list))) = (last, list::<u32>(value).split_first()) {
+                    if let Some(order) = order(list) {
+                        (o.presets[i].cfg.on, o.presets[i].cfg.order) = (on & ((1 << READINGS) - 1), order);
+                    }
+                }
+            }
             "font" => {
                 if let (Some(i), Some(f)) = (last, Family::new(value)) {
                     o.presets[i].cfg.font = Font::Installed(f);
@@ -192,6 +211,9 @@ mod tests {
         (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
         o.hooked = vec!["old game.exe".into(), "other=1.exe".into()];
         o.presets[0].cfg.reorder(18, 0);
+        o.presets[0].cfg.reorder(20, 1);
+        o.presets[0].cfg.on = (1 << FIRST_READINGS) - 1;
+        o.presets[1].cfg.on |= 1 << 20;
         let font = Font::Installed(Family::new("Segoe UI Black").unwrap());
         o.presets[2].cfg.font = Font::Dots;
         let cfg = Cfg { on: 0, x: 37, colours: [0x123456; 7], font, bold: true, outline: true, pad: 0, round: 20, ..built_in(3) };
@@ -202,12 +224,17 @@ mod tests {
     #[test]
     fn settings_from_older_versions_look_the_same() {
         let new = to_text(&Options::default());
-        let old: String = new.lines().filter(|l| !l.starts_with("style=")).map(|l| format!("{l}\n")).collect();
+        let old: String = new.lines().filter(|l| !l.starts_with("style=") && !l.starts_with("readings=")).map(|l| format!("{l}\n")).collect();
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
         let old = new.replace("\ntray=1", "");
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
+        // As 0.2.0 wrote it, with the graph on top and most readings off.
+        let order = "18 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17";
+        let line = format!("cal-perfdiag 1\npreset=5 1 1 1 16 1 60 100 0 0 {order} 1 2 3 4 5 6 7 Advanced");
+        let c = from_text(&line).presets[0].cfg;
+        assert_eq!((c.on, c.order[0], &c.order[19..], c.colours), (5, 18, &[19, 20][..], [1, 2, 3, 4, 5, 6, 7]));
     }
 
     #[test]
@@ -233,11 +260,11 @@ mod tests {
             let o = from_text(&good[..cut]);
             assert!(o.current < o.presets.len());
         }
-        let wild = good.replace("\npreset=", "\npreset=4294967295 9 9 99 99 99 999 0 999 999 7 7 7 ");
+        let wild = good.replace("\npreset=", "\npreset=4294967295 9 9 99 99 99 999 0 999 999 7 7 7 ").replace("\nreadings=", "\nreadings=4294967295 7 7 ");
         for p in from_text(&wild).presets {
             let mut all = p.cfg.order;
             all.sort();
-            assert_eq!(all, built_in(1).order);
+            assert!(all.iter().enumerate().all(|(i, &o)| i == o as usize) && p.cfg.on < 1 << READINGS);
             assert!(p.cfg.cols <= 6 && p.cfg.size <= 40 && p.cfg.x <= 100);
         }
     }

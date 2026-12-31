@@ -23,6 +23,11 @@ const NAME: PCWSTR = w!("Cal-PerfDiag frames");
 const DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const D3D9: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
 const KERNEL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
+/// Games with NVIDIA Reflex, which every game with DLSS frame generation has, announce here which
+/// frames are their own. While anyone listens they also send themselves a harmless message.
+const REFLEX: GUID = GUID::from_u128(0x0d216f06_82a6_4d49_bc4f_8f38ae56efab);
+/// Intel's open format, in which XeSS, FSR and AMD's driver announce generated frames.
+const TYPES: GUID = GUID::from_u128(0xecaa4712_4644_442f_b94c_a32f6cf8a499);
 
 /// Provider, keyword, and the few events that mean "a program handed over a frame".
 /// Windows drops every other event before it costs anything.
@@ -31,6 +36,10 @@ const SOURCES: [(&GUID, u64, &[u16]); 3] = [
     (&D3D9, 0x2, &[1]),
     (&KERNEL, 0x800_0000, &[184]),
 ];
+
+/// What generated frames are recognised by. Frame times do not need these, so it is no problem
+/// if Windows refuses one. An empty list lets every event through: these have no numbers.
+const EXTRAS: [(&GUID, u64, &[u16]); 2] = [(&REFLEX, 0, &[]), (&TYPES, 0x1, &[1, 2])];
 
 /// A frame that a program finished.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,9 +52,27 @@ pub struct Present {
     pub at: i64,
 }
 
+/// Something a game or a graphics driver said about one of its frames.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mark {
+    pub pid: u32,
+    pub what: What,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum What {
+    /// The game began its own frame with this number.
+    Start(u32),
+    /// The game hands over its own frame with this number.
+    Show(u32),
+    /// A frame of this type is shown. Types from 50 on were generated.
+    Made(u8),
+}
+
 #[derive(Default)]
 struct Inbox {
     frames: Mutex<Vec<Present>>,
+    marks: Mutex<Vec<Mark>>,
     ended: AtomicBool,
 }
 
@@ -55,6 +82,9 @@ const MOST: usize = 200_000;
 impl Inbox {
     fn lock(&self) -> MutexGuard<'_, Vec<Present>> {
         self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn marks(&self) -> MutexGuard<'_, Vec<Mark>> {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -119,6 +149,26 @@ fn decode(provider: &GUID, id: u16, pid: u32, at: i64, data: &[u8]) -> Option<Pr
     (!test && chain != 0).then_some(Present { pid, chain, at })
 }
 
+/// Picks out what is said about frames. The layouts are public: NVIDIA's `pclstats.h` and the
+/// event list of Intel's PresentMon.
+fn decode_mark(provider: &GUID, id: u16, pid: u32, data: &[u8]) -> Option<Mark> {
+    let number = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let what = if same(provider, &REFLEX) {
+        // The marker and the 64 bits of the frame's number. Other events here are shorter.
+        data.get(..12)?;
+        match number(0)? {
+            0 => What::Start(number(4)?),
+            4 => What::Show(number(4)?),
+            _ => return None,
+        }
+    } else if same(provider, &TYPES) {
+        What::Made(*data.get(match id { 1 => 4, 2 => 16, _ => return None })?)
+    } else {
+        return None;
+    };
+    Some(Mark { pid, what })
+}
+
 fn same(a: &GUID, b: &GUID) -> bool {
     (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
 }
@@ -139,6 +189,11 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             let mut frames = inbox.lock();
             if frames.len() < MOST {
                 frames.push(p);
+            }
+        } else if let Some(m) = decode_mark(&h.ProviderId, h.EventDescriptor.Id, h.ProcessId, data) {
+            let mut marks = inbox.marks();
+            if marks.len() < MOST {
+                marks.push(m);
             }
         }
     }
@@ -170,6 +225,9 @@ impl Trace {
                     return stop(error);
                 }
             }
+            for (provider, keyword, events) in EXTRAS {
+                enable(control, provider, keyword, events);
+            }
 
             let inbox = Arc::new(Inbox::default());
             let mut file: EVENT_TRACE_LOGFILEW = mem::zeroed();
@@ -198,12 +256,14 @@ impl Trace {
         }
     }
 
-    /// Moves every frame since the last call into `into`, oldest first.
-    /// Returns `false` if something else stopped the trace.
-    pub fn take(&self, into: &mut Vec<Present>) -> bool {
+    /// Moves every frame since the last call into `into`, oldest first, and what was said about
+    /// frames into `marks`. Returns `false` if something else stopped the trace.
+    pub fn take(&self, into: &mut Vec<Present>, marks: &mut Vec<Mark>) -> bool {
         into.clear();
+        marks.clear();
         unsafe { ControlTraceW(self.control, ptr::null(), &mut properties().head, EVENT_TRACE_CONTROL_FLUSH) };
         mem::swap(&mut *self.inbox.lock(), into);
+        mem::swap(&mut *self.inbox.marks(), marks);
         !self.inbox.ended.load(Ordering::Relaxed)
     }
 }
@@ -238,8 +298,10 @@ unsafe fn enable(control: CONTROLTRACE_HANDLE, provider: &GUID, keyword: u64, ev
     unsafe {
         let mut p: ENABLE_TRACE_PARAMETERS = mem::zeroed();
         p.Version = 2;
-        p.EnableFilterDesc = &mut about;
-        p.FilterDescCount = 1;
+        if !events.is_empty() {
+            p.EnableFilterDesc = &mut about;
+            p.FilterDescCount = 1;
+        }
         // Level 5 is "everything". The filter above decides what is kept.
         EnableTraceEx2(control, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5, keyword, 0, 0, &p)
     }
@@ -266,11 +328,26 @@ mod tests {
         assert_eq!(decode(&DXGI, 42, 7, 99, &[1, 2, 3]), None, "a short event is ignored");
     }
 
+    #[test]
+    fn announcements_about_frames_are_read() {
+        let mark = |marker: u32| [&marker.to_le_bytes()[..], &77u64.to_le_bytes()].concat();
+        let said = |what| Some(Mark { pid: 7, what });
+        assert_eq!(decode_mark(&REFLEX, 0, 7, &mark(0)), said(What::Start(77)));
+        assert_eq!(decode_mark(&REFLEX, 0, 7, &[mark(4), vec![1, 0, 0, 0]].concat()), said(What::Show(77)), "newer games add a value");
+        assert_eq!(decode_mark(&REFLEX, 0, 7, &mark(11)), None, "the frame that was generated from it");
+        assert_eq!(decode_mark(&REFLEX, 0, 7, &[0; 4]), None, "a short event is something else");
+        let shown = [&5u32.to_le_bytes()[..], &[101]].concat();
+        assert_eq!(decode_mark(&TYPES, 1, 7, &shown), said(What::Made(101)));
+        assert_eq!(decode_mark(&TYPES, 2, 7, &[vec![0; 16], vec![100], vec![0; 8]].concat()), said(What::Made(100)));
+        assert_eq!(decode_mark(&TYPES, 3, 7, &shown), None);
+        assert_eq!(decode_mark(&DXGI, 1, 7, &mark(0)), None);
+    }
+
     /// Without admin rights Windows must say so, and nothing may be left running.
     #[test]
     fn starting_works_or_says_why() {
         match Trace::start() {
-            Ok(t) => assert!(t.take(&mut vec![])),
+            Ok(t) => assert!(t.take(&mut vec![], &mut vec![])),
             Err(why) => assert_eq!(why, Refused::NeedsAdmin),
         }
     }

@@ -1,0 +1,29 @@
+[package]
+name = "perfdiag-setup"
+version = "0.3.0"
+license = "MIT AND OFL-1.1"
+edition = "2024"
+description = "Installs, updates and removes PerfDiag"
+
+[features]
+# Shows the whole installer without changing this PC: everything goes into the temporary folder.
+trial = []
+
+[[bin]]
+name = "Cal-PerfDiag-Setup"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem",
+  "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_SystemInformation",
+  "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+ttf-parser = "0.25"
+png = "0.18"
+
+[dev-dependencies]
+png = "0.18"

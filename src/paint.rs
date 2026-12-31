@@ -52,7 +52,7 @@ pub struct Canvas {
 }
 
 #[inline]
-fn blend(under: &mut u32, rgb: u32, alpha: u32) {
+pub fn blend(under: &mut u32, rgb: u32, alpha: u32) {
     match alpha {
         0 => {}
         255 => *under = 0xff00_0000 | rgb,
@@ -70,7 +70,7 @@ fn blend(under: &mut u32, rgb: u32, alpha: u32) {
 }
 
 #[inline]
-fn byte(cover: f32) -> u32 {
+pub fn byte(cover: f32) -> u32 {
     (cover.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
 }
 

@@ -1,6 +1,8 @@
 # Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 # SPDX-License-Identifier: MIT
 # Builds or tests the app. Examples: .\build.ps1    .\build.ps1 test    .\build.ps1 streamdeck
+# .\build.ps1 setup builds the installer with the app and the plugin in it. .\build.ps1 setup trial
+# builds one that shows everything but changes nothing outside the temporary folder.
 # Adds the tools that ship with Rust to the path, and builds in a short folder
 # because the linker fails when paths are very long.
 param([Parameter(ValueFromRemainingArguments)][string[]]$Command)
@@ -8,6 +10,27 @@ if (-not $Command) { $Command = 'build', '--release' }
 $tools = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
 if (Test-Path $tools) { $env:PATH = "$tools;$env:PATH" }
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'cal-build' }
+if ($Command[0] -eq 'setup') {
+    # The installer holds the other two, so they are built first, each by this same script.
+    & $PSCommandPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $PSCommandPath streamdeck
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $env:CAL_SETUP_APP = "$PSScriptRoot\dist\Cal-PerfDiag.exe"
+    $env:CAL_SETUP_PLUGIN = "$PSScriptRoot\dist\Cal-PerfDiag.streamDeckPlugin"
+    $trial = $Command -contains 'trial'
+    $name = if ($trial) { 'Cal-PerfDiag-Setup-trial.exe' } else { 'Cal-PerfDiag-Setup.exe' }
+    $extra = @(if ($trial) { '--features', 'trial' })
+    Push-Location $PSScriptRoot
+    try { cargo build --release --package perfdiag-setup @extra } finally {
+        Pop-Location
+        $env:CAL_SETUP_APP = $env:CAL_SETUP_PLUGIN = $null
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Copy-Item "$env:CARGO_TARGET_DIR\release\Cal-PerfDiag-Setup.exe" "$PSScriptRoot\dist\$name" -Force
+    '{0:N0} KB  dist\{1}' -f ((Get-Item "$PSScriptRoot\dist\$name").Length / 1KB), $name
+    exit 0
+}
 Push-Location $PSScriptRoot
 $deck = $Command[0] -eq 'streamdeck'
 if ($deck) { $Command = 'build', '--release', '--package', 'perfdiag-streamdeck' }

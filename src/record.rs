@@ -52,6 +52,9 @@ pub struct Recording {
     /// Stretches of loading in seconds of play, in order. `None` in recordings from before 0.2.0
     /// and in those that were cut short, which do not say.
     pub loading: Option<Vec<(f32, f32)>>,
+    /// The upscaler and the frame generation it mostly ran with, such as "DLSS" and "DLSS 2x".
+    /// Empty when none was found, and in recordings from before 0.3.0.
+    pub boost: [String; 2],
 }
 
 /// Turns figures into bytes. Kept apart from the file so it can be tested alone.
@@ -126,6 +129,15 @@ impl Encoder {
         self.out.push(b'P');
         number(&mut self.out, stretches.len() as u32);
         stretches.iter().flat_map(|s| [s.0, s.1]).for_each(|v| self.out.extend(v.to_le_bytes()));
+    }
+
+    /// Notes the upscaler and the frame generation. This is newer than the loading, so it comes
+    /// after it: version 0.2.0 then still shows everything else.
+    pub fn boost(&mut self, upscaler: &str, maker: &str) {
+        self.close_frames();
+        self.out.push(b'U');
+        text(&mut self.out, upscaler);
+        text(&mut self.out, maker);
     }
 }
 
@@ -223,6 +235,7 @@ impl Reader<'_> {
                 }
                 r.loading = Some(list);
             }
+            b'U' => r.boost = [self.text()?, self.text()?],
             _ => return None,
         }
         Some(())
@@ -430,6 +443,19 @@ pub mod tests {
     }
 
     #[test]
+    fn upscaling_and_frame_generation_are_noted_last() {
+        let mut e = full();
+        e.loading(&[(1.0, 2.0)]);
+        let known = e.out.len();
+        e.boost("DLSS", "DLSS 2x");
+        let r = decode(&e.out).unwrap();
+        assert_eq!((r.boost, r.loading), (["DLSS".to_string(), "DLSS 2x".to_string()], Some(vec![(1.0, 2.0)])));
+        // What 0.2.0 reads: everything in front of the block it does not know.
+        assert_eq!(e.out[known], b'U');
+        assert_eq!(decode(&e.out[..known]).unwrap().boost, [String::new(), String::new()]);
+    }
+
+    #[test]
     fn a_recording_survives_a_round_trip() {
         let r = decode(&full().out).unwrap();
         assert_eq!((r.game.as_str(), r.start, r.frames.len()), ("Sample Gamé", 1_766_800_000, 1001));
@@ -443,6 +469,7 @@ pub mod tests {
     fn a_cut_or_damaged_file_never_breaks_the_app() {
         let mut good = full();
         good.loading(&[(0.5, 2.0), (3.0, 4.0)]);
+        good.boost("DLSS", "FSR 2x");
         let good = good.out;
         for cut in 0..good.len() {
             let _ = decode(&good[..cut]);

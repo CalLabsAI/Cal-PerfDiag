@@ -377,6 +377,7 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
     Session {
         title: title.into(),
         seconds: total.round() as u32,
+        boost: boost(&rec.boost),
         loading: loading::length(&loading).round() as u32,
         average: rate(play.len(), play.iter().map(|&f| u64::from(f)).sum()),
         low: low(&mut slowest, 0.01),
@@ -387,6 +388,15 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
         evidence,
         apps: unusual(rec, &usual),
     }
+}
+
+/// The upscaler and the frame generation in one line. The text is from a file, so it is kept short.
+fn boost([upscaler, maker]: &[String; 2]) -> String {
+    let word = |s: &String, what: &str| {
+        let s: String = s.chars().filter(|&c| crate::font::has(c)).take(20).collect();
+        (!s.is_empty() && s != "Off").then(|| format!("{s} {what}"))
+    };
+    [word(upscaler, "upscaling"), word(maker, "frame gen")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 /// `play` is the frames without loading.
@@ -480,6 +490,13 @@ pub fn size(mb: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upscaling_and_frame_generation_become_one_line() {
+        let line = |a: &str, b: &str| boost(&[a.into(), b.into()]);
+        assert_eq!(line("DLSS", "DLSS 2x"), "DLSS upscaling, DLSS 2x frame gen");
+        assert_eq!([line("FSR", "Off"), line("", "2x"), line("", "")], ["FSR upscaling", "2x frame gen", ""]);
+    }
     use crate::record::tests::reading;
 
     /// Five minutes at 100 FPS with a stutter every 30 seconds. `f` changes the figures: it gets

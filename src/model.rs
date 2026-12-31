@@ -3,8 +3,10 @@
 //! What the app shows: readings, overlay presets, play sessions and live figures.
 //! The sample data at the bottom fills the overlay preview when no game is running.
 
-pub const READINGS: usize = 19;
+pub const READINGS: usize = 21;
 pub const GRAPH: u8 = 18;
+/// The number of readings up to 0.2.0, which have the lowest ids.
+pub const FIRST_READINGS: usize = 19;
 const LOW01: u8 = 2;
 
 /// Name in the app, label on the overlay, colour group.
@@ -28,6 +30,8 @@ pub const READING: [(&str, &str, u8); READINGS] = [
     ("Busiest app", "APP", 2),
     ("Clock", "TIME", 0),
     ("Frame graph", "", 0),
+    ("Upscaling", "UPSCALE", 0),
+    ("Frame gen", "FRAME GEN", 0),
 ];
 
 /// Frames, GPU, CPU, Memory, Numbers, Warnings, Background.
@@ -142,13 +146,20 @@ pub const BUILT_IN: [(&str, &str); 4] = [
     ("Cinema", "A faint FPS number"),
 ];
 
+/// Every reading in its usual place, with the graph last.
+pub fn usual_order() -> [u8; READINGS] {
+    let mut order = std::array::from_fn(|i| i as u8);
+    order[GRAPH as usize..].rotate_left(1);
+    order
+}
+
 fn bits(ids: &[u8]) -> u32 {
     ids.iter().fold(0, |b, id| b | 1 << id)
 }
 
 pub fn built_in(i: usize) -> Cfg {
     let base = Cfg {
-        order: std::array::from_fn(|i| i as u8),
+        order: usual_order(),
         on: bits(&[0, 1, 4, 5, 9, 12, GRAPH]),
         font: Font::Plain,
         bold: false,
@@ -227,6 +238,8 @@ pub struct Stutter {
 pub struct Session {
     pub title: String,
     pub seconds: u32,
+    /// The upscaler and frame generation it mostly ran with, in words. Empty if none was found.
+    pub boost: String,
     /// Seconds of loading that the figures and the stutters leave out.
     pub loading: u32,
     pub average: u32,
@@ -324,7 +337,7 @@ pub struct Live {
     pub graph: Vec<f32>,
     /// The slowest frame in each tenth of a second, in milliseconds. Up to `HISTORY` of them.
     pub history: Vec<f32>,
-    pub rows: [[String; 3]; 5],
+    pub rows: [[String; 3]; 7],
 }
 
 pub mod sample {
@@ -401,6 +414,7 @@ pub mod sample {
         Session {
             title: title.into(),
             seconds: [2520, 1980, 3300][n],
+            boost: ["DLSS upscaling, DLSS 2x frame gen", "", "FSR upscaling"][n].into(),
             loading: [72, 0, 0][n],
             average: [144, 138, 117][n],
             low: [97, 101, 84][n],
@@ -444,7 +458,7 @@ pub mod sample {
             seconds: 768,
             values: [
                 "144", "97", "41", "6.9 ms", "94%", "68°", "2.61 GHz", "86%", "9.8 GB", "58%", "81%", "5.2 GHz",
-                "17.9 GB", "8.3 GB", "12 MB/s", "3", "Browser", "8:32 pm", "",
+                "17.9 GB", "8.3 GB", "12 MB/s", "3", "Browser", "8:32 pm", "", "DLSS", "DLSS 2x",
             ]
             .map(text),
             graph: vec![
@@ -458,6 +472,8 @@ pub mod sample {
                 ["Video memory", "9.8 GB", "of 12 GB"],
                 ["RAM", "17.9 GB", "of 32 GB"],
                 ["Stutters", "3", "last at 11:20"],
+                ["Upscaling", "DLSS", "loaded by the game"],
+                ["Frame gen", "DLSS 2x", "from 72 FPS"],
             ]
             .map(|r| r.map(text)),
         }
@@ -471,7 +487,7 @@ mod tests {
     #[test]
     fn built_in_presets_match_the_design() {
         let shown = |i| built_in(i).live().count();
-        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [19, 7, 2, 1]);
+        assert_eq!([shown(0), shown(1), shown(2), shown(3)], [21, 7, 2, 1]);
         assert_eq!((built_in(3).seen, built_in(3).labels, built_in(3).x), (18, false, 100));
         assert!((0..4).all(|i| built_in(i).font == Font::Plain));
     }
@@ -484,6 +500,7 @@ mod tests {
         c.reorder(18, 0);
         assert_eq!(c.order[..4], [18, 1, 2, 0]);
         c.reorder(18, 99);
+        assert_eq!(c.order[READINGS - 1], 18);
         let mut all = c.order;
         all.sort();
         assert!(all.iter().enumerate().all(|(i, &o)| i == o as usize));

@@ -78,7 +78,7 @@ impl OutlineBuilder for Dots {
     }
 }
 
-fn fonts(out: &Path) {
+pub fn fonts(out: &Path) {
     let data = fs::read("assets/Tomorrow-Regular.ttf").unwrap();
     let face = Face::parse(&data, 0).unwrap();
     assert_eq!(face.units_per_em(), 1000);
@@ -164,7 +164,8 @@ const MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" man
 <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware></windowsSettings></application>
 </assembly>"#;
 
-fn resources(out: &Path) {
+/// `level` is the rights that Windows gives the program: `asInvoker` or `requireAdministrator`.
+pub fn resources(out: &Path, about: &str, file: &str, level: &str) {
     let sizes = [16, 20, 24, 32, 48, 64, 256];
     let icons: Vec<_> = sizes.iter().map(|&s| icon(s)).collect();
     let mut group = [0u16, 1, sizes.len() as u16].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
@@ -174,8 +175,8 @@ fn resources(out: &Path) {
         group.extend((i as u16 + 1).to_le_bytes());
     }
     let icons = icons.into_iter().enumerate().map(|(i, d)| (i as u32 + 1, d)).collect();
-    let version = version("Cal - PerfDiag", "Cal-PerfDiag.exe", 1);
-    let types = vec![(3, icons), (14, vec![(1, group)]), (16, vec![(1, version)]), (24, vec![(1, MANIFEST.into())])];
+    let version = version(about, file, 1);
+    let types = vec![(3, icons), (14, vec![(1, group)]), (16, vec![(1, version)]), (24, vec![(1, MANIFEST.replace("asInvoker", level).into())])];
     let file = out.join("resources.o");
     fs::write(&file, object(&types)).unwrap();
     println!("cargo:rustc-link-arg-bins={}", file.display());
@@ -200,5 +201,5 @@ fn main() {
     let out = env::var("OUT_DIR").unwrap();
     hook(Path::new(&out));
     fonts(Path::new(&out));
-    resources(Path::new(&out));
+    resources(Path::new(&out), "Cal - PerfDiag", "Cal-PerfDiag.exe", "asInvoker");
 }

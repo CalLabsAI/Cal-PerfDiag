@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering::*, fence};
 pub const WINDOW: &str = "CalPerfDiag";
 /// The window message that carries a `Command`, by the name both sides register.
 pub const MESSAGE: &str = "CalPerfDiagRemote";
+/// Closes the app, whatever its settings say, and saves a recording first. The installer sends it.
+/// Windows only lets programs with the same rights as the app do so.
+pub const QUIT: u32 = 0x8004;
 
 /// The shared memory that belongs to a window class, in this Windows session only.
 pub fn section(window: &str) -> String {

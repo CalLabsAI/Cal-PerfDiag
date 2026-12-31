@@ -80,7 +80,8 @@ fn own(face: Face) -> Option<Rc<Loaded>> {
     if face == Own { OWN.with_borrow(Clone::clone).filter(|o| !o.data.is_empty()) } else { None }
 }
 
-fn dots(c: char) -> u64 {
+/// The dots of a character in Cal Dots: six in a row, from the top left.
+pub fn dots(c: char) -> u64 {
     let i = match c {
         ' '..='~' => c as usize - 32,
         '°' => 95,
@@ -101,6 +102,41 @@ pub fn width(face: Face, size: f32, s: &str) -> f32 {
             s.chars().filter_map(|c| glyph(own.as_deref(), c)).map(|g| g.1).sum::<f32>() * size
         }
     }
+}
+
+/// Text in the plain font as the path of an SVG, centred on `mid`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn outline(size: f32, x: f32, mid: f32, s: &str) -> String {
+    let (em, base, mut pen, mut all) = (size / 1000.0, mid + size * 0.4, x, String::new());
+    for (data, advance, start) in s.chars().filter_map(|c| glyph(None, c)) {
+        let mut at = start + 8;
+        let mut open = false;
+        loop {
+            let count = match data[at] {
+                op @ 1..=3 => {
+                    if op == 1 && open {
+                        all.push('Z');
+                    }
+                    open = true;
+                    all.push([b'M', b'L', b'Q'][op as usize - 1] as char);
+                    if op == 3 { 2 } else { 1 }
+                }
+                _ => break,
+            };
+            at += 1;
+            for _ in 0..count {
+                let next = |i: usize| i16::from_le_bytes([data[i], data[i + 1]]) as f32 * em;
+                all += &format!("{:.2} {:.2} ", pen + next(at), base - next(at + 2));
+                at += 4;
+            }
+        }
+        if open {
+            all.push('Z');
+        }
+        pen += advance * size;
+    }
+    all
 }
 
 impl Canvas {

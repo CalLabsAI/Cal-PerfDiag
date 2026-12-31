@@ -5,6 +5,7 @@
 
 mod analyse;
 mod app;
+mod boost;
 mod capture;
 mod font;
 mod fonts;
@@ -12,8 +13,11 @@ mod inject;
 mod loading;
 mod model;
 mod name;
+mod nvidia;
 mod overlay;
 mod paint;
+#[cfg(test)]
+mod board;
 #[cfg(test)]
 mod readme;
 mod record;
@@ -25,6 +29,7 @@ mod store;
 #[cfg(test)]
 mod streamdeck;
 mod trace;
+mod update;
 mod view;
 mod win;
 

@@ -7,6 +7,7 @@ use crate::inject::Inside;
 use crate::model::*;
 use crate::overlay::Plan;
 use crate::paint::{Canvas, LOGO, Rect};
+use crate::update::{OWN, Update};
 
 /// The colours of the app window.
 struct Inks {
@@ -18,7 +19,6 @@ struct Inks {
     line: u32,
     outline: u32,
     edge: u32,
-    unlit: u32,
     calm: u32,
     lit: u32,
     hot: u32,
@@ -30,12 +30,12 @@ struct Inks {
 
 const DARK: Inks = Inks {
     back: 0x151617, text: 0xeeeeee, strong: 0xffffff, soft: 0xb3b3b3, muted: 0xa3a5a7, line: 0x2a2c2e,
-    outline: 0x3a3c3e, edge: 0x4a4d50, unlit: 0x26282a, calm: 0x686b6e, lit: 0xf4f4f4, hot: CORAL, off: 0x74777a,
+    outline: 0x3a3c3e, edge: 0x4a4d50, calm: 0x686b6e, lit: 0xf4f4f4, hot: CORAL, off: 0x74777a,
     popup: 0x1e2022, hover: 0x2a2c2e, faint: 0x6b6e71,
 };
 const LIGHT: Inks = Inks {
     back: 0xf5f5f3, text: 0x1b1c1d, strong: 0x000000, soft: 0x4d5053, muted: 0x5b5e61, line: 0xdddedd,
-    outline: 0xbfc1c3, edge: 0x9b9ea1, unlit: 0xdedfdf, calm: 0x94979a, lit: 0x1b1c1d, hot: 0xb0413d, off: 0x85888b,
+    outline: 0xbfc1c3, edge: 0x9b9ea1, calm: 0x94979a, lit: 0x1b1c1d, hot: 0xb0413d, off: 0x85888b,
     popup: 0xffffff, hover: 0xececea, faint: 0x9a9da0,
 };
 
@@ -347,11 +347,11 @@ impl View<'_> {
         self.graph(Rect::new(LEFT, y + 156.0, WIDE - 52.0, 76.0));
         self.c.text(Face::Text, 12.0, LEFT, y + 250.0, "Frame time, last 30 seconds", ink.muted);
         for (i, [name, value, note]) in live.rows.iter().enumerate() {
-            let y = y + 274.0 + i as f32 * 36.0;
+            let y = y + 268.0 + i as f32 * 33.0;
             self.rule(y);
-            self.say(LEFT, y + 18.0, name, ink.muted);
-            self.say(LEFT + 130.0, y + 18.0, value, ink.text);
-            self.say_right(RIGHT, y + 18.0, note, ink.muted);
+            self.say(LEFT, y + 16.5, name, ink.muted);
+            self.say(LEFT + 130.0, y + 16.5, value, ink.text);
+            self.say_right(RIGHT, y + 16.5, note, ink.muted);
         }
         let last = "Not a game";
         let x = RIGHT - font::width(Face::Text, S, last);
@@ -359,15 +359,22 @@ impl View<'_> {
         self.word(Act::NotGame, x, self.end - BUTTON / 2.0, last, ink.muted);
     }
 
-    /// The live frame times as a line, with a scale in milliseconds beside it. New ones come in on the right.
+    /// Lines across a graph of frame times, with a scale in milliseconds beside them. `more` says
+    /// that some frames took longer than the top.
+    fn scale(&mut self, r: Rect, top: f32, more: bool) {
+        for part in [0.0, 0.5, 1.0] {
+            let y = r.bottom() - part * r.h;
+            let plus = if more && part == 1.0 { "+" } else { "" };
+            self.c.rule(r.x, y, r.w, 1.0, self.ink.line);
+            self.c.text_right(Face::Text, 12.0, RIGHT, y, &format!("{}{plus} ms", top * part), self.ink.muted);
+        }
+    }
+
+    /// The live frame times as a line. New ones come in on the right.
     fn graph(&mut self, r: Rect) {
         let (ink, list) = (self.ink, &self.app.live.history);
         let top = graph_top(list);
-        for part in [0.0, 0.5, 1.0] {
-            let y = r.bottom() - part * r.h;
-            self.c.rule(r.x, y, r.w, 1.0, ink.line);
-            self.c.text_right(Face::Text, 12.0, RIGHT, y, &format!("{} ms", top * part), ink.muted);
-        }
+        self.scale(r, top, false);
         let step = r.w / (HISTORY - 1) as f32;
         let first = r.right() - list.len().saturating_sub(1) as f32 * step;
         let points: Vec<_> =
@@ -377,13 +384,30 @@ impl View<'_> {
         }
     }
 
-    /// One of the 60 columns in a dotted timeline.
-    fn column(&mut self, x: usize, y: f32, lit: usize, ink: u32) {
-        let k = WIDE / 600.0;
-        for row in 0..12 {
-            let (r, ink) = if row < lit { (3.6, ink) } else { (1.3, self.ink.unlit) };
-            let (cx, cy) = ((x * 10 + 5) as f32 * k, (115 - row * 10) as f32 * k);
-            self.c.circle(LEFT + cx, y + cy, r * k, ink);
+    /// The frame times of a whole report as a line, with a spike that can be clicked for each stutter.
+    fn timeline(&mut self, r: Rect, s: &Session) {
+        let (ink, picked) = (self.ink, self.app.picked);
+        let (top, more) = report_top(&s.frame_ms);
+        self.scale(r, top, more);
+        let place = |i: usize| r.x + i as f32 / (SAMPLES - 1) as f32 * r.w;
+        let points: Vec<_> =
+            s.frame_ms.iter().enumerate().map(|(i, ms)| (place(i), r.bottom() - (ms / top).min(1.0) * r.h)).collect();
+        self.c.line(&points, 1.2, ink.calm);
+        let fits = |c: Cause| self.app.why.is_none_or(|w| w == c);
+        let spike = |at: usize| &points[at.saturating_sub(1)..(at + 2).min(points.len())];
+        for e in s.stutters.iter().filter(|e| fits(e.cause)) {
+            self.c.line(spike(e.at), 1.4, ink.text);
+        }
+        if let Some(e) = s.stutters.get(picked) {
+            self.c.line(spike(e.at), 1.8, ink.hot);
+        }
+        // Many stutters can be close together, so each stretch stands for the chosen or the worst one.
+        for x in 0..60 {
+            let here = s.stutters.iter().enumerate().filter(|(_, e)| e.at / 10 == x);
+            if let Some((i, e)) = here.max_by_key(|&(i, e)| (i == picked, fits(e.cause), e.ms)) {
+                let spot = Rect::new((place(e.at) - 9.0).max(0.0), r.y, 18.0, r.h);
+                self.put(Act::Mark(i as u16), spot, i == picked);
+            }
         }
     }
 
@@ -405,6 +429,7 @@ impl View<'_> {
 
         self.big(72.0, LEFT, y + 81.0, &s.average.to_string());
         self.say(LEFT, y + 129.5, "Average FPS", ink.muted);
+        self.say_right(RIGHT, y + 55.0, &s.boost, ink.muted);
         let mut right = RIGHT;
         for (n, name) in [(s.stutters.len() as u32, "Stutters"), (s.low01, "0.1% low"), (s.low, "1% low")] {
             let x = right - font::width(Face::Text, S, name);
@@ -413,36 +438,16 @@ impl View<'_> {
             right = x - 28.0;
         }
 
-        let top = y + 159.0;
-        let mut marks = vec![];
-        for x in 0..60 {
-            let peak = s.frame_ms[x * 10..x * 10 + 10].iter().fold(0f32, |a, &b| a.max(b));
-            // Several stutters can share a column, so it stands for the chosen or the worst one.
-            let here = s.stutters.iter().enumerate().filter(|(_, e)| e.at / 10 == x);
-            let fits = |c: Cause| self.app.why.is_none_or(|w| w == c);
-            let own = here.max_by_key(|&(i, e)| (i == self.app.picked, fits(e.cause), e.ms));
-            let shade = match own {
-                Some((i, _)) if i == self.app.picked => ink.hot,
-                Some((_, e)) if fits(e.cause) => ink.text,
-                _ => ink.calm,
-            };
-            self.column(x, top, ((peak / 6.0).round() as usize).clamp(1, 12), shade);
-            if let Some((i, _)) = own {
-                let mid = LEFT + (x * 10 + 5) as f32 * WIDE / 600.0;
-                marks.push((Act::Mark(i as u16), Rect::new((mid - 9.0).max(0.0), top, 18.0, 80.0), i == self.app.picked));
-            }
-        }
-        for (act, r, stop) in marks {
-            self.put(act, r, stop);
-        }
+        let r = Rect::new(LEFT, y + 164.0, WIDE - 60.0, 70.0);
+        self.timeline(r, s);
         self.c.text(Face::Text, 12.0, LEFT, y + 253.0, "0:00", ink.muted);
-        let mut hint = "Taller is slower".to_string();
+        let mut hint = "Frame time".to_string();
         if s.loading > 0 {
-            hint = format!("Loading left out: {}", clock(s.loading));
+            hint = format!("Frame time, without {} of loading", clock(s.loading));
         }
-        let x = (WIDTH - font::width(Face::Text, 12.0, &hint)) / 2.0;
+        let x = r.x + (r.w - font::width(Face::Text, 12.0, &hint)) / 2.0;
         self.c.text(Face::Text, 12.0, x, y + 253.0, &hint, ink.muted);
-        self.c.text_right(Face::Text, 12.0, RIGHT, y + 253.0, &clock(s.seconds), ink.muted);
+        self.c.text_right(Face::Text, 12.0, r.right(), y + 253.0, &clock(s.seconds), ink.muted);
 
         let mut row = y + 276.0;
         for (cause, count) in s.found().into_iter().take(5) {
@@ -941,10 +946,18 @@ impl View<'_> {
         self.rule(y);
         self.say(LEFT, y + 22.0, "Settings per game", ink.faint);
         self.say_right(RIGHT, y + 22.0, "Not ready yet", ink.faint);
-        self.say(LEFT, self.end - 9.5, concat!("Version ", env!("CARGO_PKG_VERSION")), ink.muted);
         if self.app.cannot_save {
-            self.say_right(RIGHT, self.end - 9.5, "This folder is read-only, so settings are not saved", ink.hot);
+            self.say(LEFT, self.end - BUTTON - 18.0, "This folder is read-only, so settings are not saved", ink.hot);
         }
+        let (press, note) = match &self.app.update {
+            Update::Unasked => ("Check for updates".into(), format!("Version {OWN}")),
+            Update::Asking => ("Checking".into(), format!("Version {OWN}")),
+            Update::Newest => ("Check for updates".into(), format!("{OWN} is the newest version")),
+            Update::Newer(new) => (format!("Get {new}"), format!("You have {OWN}")),
+            Update::Failed => ("Try again".into(), "GitHub did not answer".into()),
+        };
+        self.button(Act::Update, &press);
+        self.say_right(RIGHT, self.end - BUTTON / 2.0, &note, ink.muted);
     }
 
     fn ignored(&mut self, y: f32) {
@@ -1045,6 +1058,16 @@ fn graph_top(list: &[f32]) -> f32 {
         top *= 2.0;
     }
     top
+}
+
+/// The top of a report's graph, and whether frames go past it. One long freeze would press every
+/// other stutter flat, so the top is at most about 16 usual frames.
+fn report_top(list: &[f32]) -> (f32, bool) {
+    let mut sorted = list.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let usual = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+    let (all, most) = (graph_top(list), graph_top(&[usual * 16.0]));
+    (all.min(most), all > most)
 }
 
 #[cfg(test)]
@@ -1411,6 +1434,13 @@ mod tests {
     fn the_live_graph_has_room_for_every_frame() {
         assert_eq!([&[][..], &[7.0], &[20.0, 3.0], &[20.1], &[36.0], &[5000.0]].map(graph_top), [20.0, 20.0, 20.0, 40.0, 40.0, 5120.0]);
         assert_eq!(graph_top(&[f32::INFINITY]), 10240.0);
+        let mut long = vec![7.0; 100];
+        assert_eq!(report_top(&long), (20.0, false));
+        long[40] = 90.0;
+        assert_eq!(report_top(&long), (160.0, false));
+        long[60] = 2500.0;
+        assert_eq!(report_top(&long), (160.0, true), "a freeze does not hide the other stutters");
+        assert_eq!(report_top(&[]), (20.0, false));
         let mut app = start();
         app.act(Act::Go(Screen::Live));
         for history in [vec![], vec![7.0], vec![7.0; 2], vec![5000.0; HISTORY]] {
@@ -1568,6 +1598,27 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_version_is_looked_for_once_and_then_shown() {
+        let mut app = start();
+        app.act(Act::Go(Screen::Settings));
+        show(&mut app, HEIGHT);
+        assert!(!app.wants.look, "nothing is asked before the button is pressed");
+        click(&mut app, Act::Update);
+        assert!(app.wants.look && app.update == Update::Asking);
+        app.wants = Default::default();
+        click(&mut app, Act::Update);
+        assert!(!app.wants.look, "one question at a time");
+        app.update = Update::Newer("9.0.0".into());
+        click(&mut app, Act::Update);
+        assert!(app.wants.page && !app.wants.look);
+        for state in [Update::Newest, Update::Failed] {
+            (app.update, app.wants) = (state, Default::default());
+            click(&mut app, Act::Update);
+            assert!(app.wants.look && !app.wants.page);
+        }
+    }
+
+    #[test]
     fn recording_by_default_can_be_switched_off_and_on() {
         let mut app = start();
         click(&mut app, Act::Go(Screen::Settings));
@@ -1717,6 +1768,14 @@ mod tests {
             ("layout", Box::new(|a| {
                 a.act(Act::New);
                 a.act(Act::Go(Layout));
+            })),
+            ("settings-newer", Box::new(|a| {
+                a.update = Update::Newer("9.9.9".into());
+                a.act(Act::Go(Settings));
+            })),
+            ("settings-newest", Box::new(|a| {
+                (a.update, a.cannot_save) = (Update::Newest, true);
+                a.act(Act::Go(Settings));
             })),
             ("settings", Box::new(|a| {
                 a.act(Act::Go(Settings));

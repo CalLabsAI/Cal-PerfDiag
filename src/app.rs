@@ -4,6 +4,7 @@
 use crate::model::{Live, *};
 use crate::inject::Inside;
 use crate::paint::Rect;
+use crate::update::Update;
 use crate::{font, fonts, store};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -136,6 +137,8 @@ pub enum Act {
     Labels,
     Set(Slide),
     Shortcut(u8),
+    /// Asks GitHub for a newer version, or shows the one that was found.
+    Update,
     Scroll,
 }
 
@@ -258,6 +261,10 @@ pub struct Wants {
     pub load: Option<usize>,
     pub export: bool,
     pub elevate: bool,
+    /// Ask GitHub for the newest version.
+    pub look: bool,
+    /// Show the newest release in the browser.
+    pub page: bool,
     /// Capture has to hear about a changed setting.
     pub orders: bool,
     pub record: Option<bool>,
@@ -320,6 +327,7 @@ pub struct App {
     pub unlocked: bool,
     /// How it stands with the overlay inside the game.
     pub inside: Inside,
+    pub update: Update,
     pub wants: Wants,
     before: Option<(Vec<Preset>, usize)>,
     grab: (f32, f32),
@@ -357,6 +365,7 @@ impl App {
             caret: 0,
             unlocked: false,
             inside: Inside::default(),
+            update: Update::default(),
             wants: Wants::default(),
             before: None,
             grab: (0.0, 0.0),
@@ -783,6 +792,14 @@ impl App {
                 c.labels = !c.labels;
             }
             Act::Shortcut(i) => self.listening = Some(i),
+            Act::Update => match self.update {
+                Update::Asking => {}
+                Update::Newer(_) => self.wants.page = true,
+                _ => {
+                    self.update = Update::Asking;
+                    self.wants.look = true;
+                }
+            },
         }
     }
 

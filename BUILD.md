@@ -6,8 +6,11 @@ You need Rust on Windows. Build files go in `%LOCALAPPDATA%\cal-build`.
 |:--|:--|
 | `.\build.ps1` | Builds `dist\Cal-PerfDiag.exe` |
 | `.\build.ps1 streamdeck` | Builds `dist\Cal-PerfDiag.streamDeckPlugin` |
-| `.\build.ps1 test --workspace` | Runs the tests of the app, the plugin and the DLL |
-| `.\build.ps1 test readme -- --ignored` | Draws the pictures in the README again. Do this after a change to the look or the version, and check the version and figures in the README text too. |
+| `.\build.ps1 setup` | Builds the app and the plugin, and then `dist\Cal-PerfDiag-Setup.exe` with both in it |
+| `.\build.ps1 setup trial` | Builds an installer that shows everything, but only changes `%TEMP%\Cal-PerfDiag-trial` and one key of the current user |
+| `.\build.ps1 test --workspace` | Runs the tests of the app, the installer, the plugin and the DLL |
+| `.\build.ps1 test --package perfdiag-setup speed -- --ignored --nocapture` | Prints how long one picture of the installer's animation takes |
+| `.\build.ps1 test --workspace readme -- --ignored` | Draws the pictures in the README again. Do this after a change to the look or the version, and check the version and figures in the README text too. |
 | `.\build.ps1 test shots -- --ignored` | Saves pictures of every screen to `shots` |
 | `.\build.ps1 test probe -- --ignored --nocapture` | Prints what this PC reports |
 | `.\build.ps1 test deck_icons -- --ignored` | Draws the plugin's icons again |
@@ -19,7 +22,7 @@ You need Rust on Windows. Build files go in `%LOCALAPPDATA%\cal-build`.
 
 ## Good to know
 
-- The project has three parts: the app, `hook` (the DLL that draws inside games) and `streamdeck` (the plugin).
+- The project has four parts: the app, `setup` (the installer), `hook` (the DLL that draws inside games) and `streamdeck` (the plugin).
 - `build.ps1` builds the DLL first and puts it in the exe. Plain `cargo build` works too, but then the app says that it can't draw inside games.
 - Write `--package` in full. PowerShell takes `-p` for itself.
 - With more than one copy of the source, give each its own `CARGO_TARGET_DIR`.

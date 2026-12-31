@@ -743,6 +743,7 @@ pub mod tests {
         let rec = Recording {
             game: String::new(), start: 0, frames: rec.frames.clone(), samples: rec.samples.clone(),
             names: rec.names.clone(), looks: rec.looks.clone(), loading: noted,
+            ..Default::default()
         };
         analyse(&rec, "", sensitivity).stutters.len()
     }

@@ -1,71 +1,16 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
 //! Draws the pictures in README.md with the app's own renderer, fonts and screens.
-//! Run it after a change to the look or the version: `.\build.ps1 test readme -- --ignored`
+//! Run it after a change to the look or the version: `.\build.ps1 test --workspace readme -- --ignored`
 use crate::app::{Act, App, HEIGHT, Options, Screen, WIDTH};
-use crate::font::{Face, width};
-use crate::inject::Inside;
+use crate::board::*;
+use crate::font::{self, Face, width};
 use crate::model::{BUILT_IN, CORAL, Cfg, Family, Font, LIGHTS, THEMES, built_in, sample};
 use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
+use crate::update::Update;
 use crate::view;
-
-const W: f32 = 880.0;
-const LEFT: f32 = 36.0;
-const RIGHT: f32 = W - LEFT;
-const WIDE: f32 = RIGHT - LEFT;
-const GAP: f32 = 16.0;
-const SCALE: f32 = 2.0;
-
-const PANEL: u32 = 0x151617;
-const LINE: u32 = 0x2a2c2e;
-const EDGE: u32 = 0x4a4d50;
-const CALM: u32 = 0x686b6e;
-const MUTED: u32 = 0xa3a5a7;
-const LIT: u32 = 0xf4f4f4;
-
-fn panel(w: f32, h: f32) -> Canvas {
-    let mut c = Canvas::new((w * SCALE) as i32, (h * SCALE) as i32, SCALE, None);
-    let all = Rect::new(0.0, 0.0, w, h);
-    c.round(all, 12.0, PANEL, 255);
-    c.frame(all, 12.0, 1.0, LINE);
-    c
-}
-
-/// Dot lettering, then a line of dots with the stutter spike.
-fn head(c: &mut Canvas, name: &str) {
-    const STEP: f32 = 10.0;
-    let start = c.text(Face::Dots, 36.0, LEFT, 48.0, name, LIT) + 20.0;
-    let count = ((RIGHT - start) / STEP) as usize;
-    for i in 0..count {
-        let tall = [1, 2, 5, 2, 1].get((i + 9).wrapping_sub(count)).copied().unwrap_or(1);
-        for row in 0..tall {
-            let (r, ink) = if tall > 1 { (2.9, LIT) } else { (1.5, EDGE) };
-            c.circle(start + (i as f32 + 0.5) * STEP, 60.0 - row as f32 * 7.6, r, ink);
-        }
-    }
-}
-
-fn say(c: &mut Canvas, size: f32, x: f32, mid: f32, s: &str, ink: u32) -> f32 {
-    c.text(Face::Text, size, x, mid, s, ink)
-}
-
-/// Writes lines no wider than `max`, and returns the middle of the line after them.
-fn wrap(c: &mut Canvas, size: f32, x: f32, mut mid: f32, max: f32, s: &str, ink: u32) -> f32 {
-    let mut line = String::new();
-    for word in s.split(' ') {
-        let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if width(Face::Text, size, &longer) > max {
-            say(c, size, x, mid, &line, ink);
-            mid += size * 1.45;
-            line = word.into();
-        } else {
-            line = longer;
-        }
-    }
-    say(c, size, x, mid, &line, ink);
-    mid + size * 1.45
-}
+use std::fmt::Write;
 
 /// The overlay over a landscape, as in the app's preview.
 fn scene(c: &mut Canvas, r: Rect, cfg: &Cfg, most: f32) {
@@ -81,33 +26,91 @@ fn scene(c: &mut Canvas, r: Rect, cfg: &Cfg, most: f32) {
     c.corners(r, 6.0, PANEL);
 }
 
-fn banner() -> Canvas {
-    let mut c = panel(W, 330.0);
-    c.text(Face::Dots, 82.0, LEFT, 82.0, "Cal - PerfDiag", LIT);
-    say(&mut c, 21.0, LEFT, 146.0, "A tiny Windows app, written entirely in Rust.", LIT);
-    say(&mut c, 21.0, LEFT, 176.0, "Finds your game, records how it runs and explains its stutters.", MUTED);
-    c.text_right(Face::Dots, 24.0, RIGHT, 146.0, env!("CARGO_PKG_VERSION"), LIT);
-    timeline(&mut c, 303.0);
-    c
+/// Round dots as one path. Every dot is a line without a length and with round ends.
+fn beads(at: impl IntoIterator<Item = (f32, f32)>, size: f32, ink: &str, more: &str) -> String {
+    let d: String = at.into_iter().map(|(x, y)| format!("M{x:.1} {y:.1}h0")).collect();
+    format!(r#"<path {more} d="{d}" stroke="{ink}" stroke-width="{size}" stroke-linecap="round"/>"#)
+}
+
+/// Dot lettering, with a light that travels through it from left to right.
+fn lettering(size: f32, x: f32, mid: f32, s: &str) -> String {
+    let step = size * 0.1;
+    let mut all = String::new();
+    for column in 0..s.len() * 6 {
+        let bits = font::dots(s.as_bytes()[column / 6] as char);
+        let rows = (0..10).filter(|row| bits >> (row * 6 + column % 6) & 1 == 1);
+        let dots: Vec<_> = rows.map(|row| (x + (column as f32 + 0.5) * step, mid + (row as f32 - 4.0) * step)).collect();
+        if !dots.is_empty() {
+            let late = format!(r#"class="b" style="animation-delay:{:.2}s""#, column as f32 * 0.025 - 10.0);
+            all += &beads(dots, step * 0.94, "#f4f4f4", &late);
+        }
+    }
+    all
+}
+
+fn words(size: f32, x: f32, mid: f32, s: &str, ink: &str) -> String {
+    format!(r#"<path d="{}" fill="{ink}"/>"#, font::outline(size, x, mid, s))
+}
+
+/// The top of the README. The line of frame times is drawn while you look, with a dot at its tip,
+/// and one stutter lights up. It stays whole for people who asked for less motion.
+fn banner() -> String {
+    const LONG: f32 = 9.0;
+    /// The part of that time in which the line is drawn.
+    const DRAWN: f32 = 0.66;
+    let points = session(LEFT + WIDE, 322.0, 118.0);
+    let path = |p: &[(f32, f32)]| p.iter().enumerate().map(|(i, (x, y))| format!("{}{x:.1} {y:.1}", if i == 0 { 'M' } else { 'L' })).collect::<String>();
+    let mut far = vec![0.0f32];
+    for p in points.windows(2) {
+        far.push(far.last().unwrap() + (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1));
+    }
+    let all = far.last().unwrap();
+    let line = path(&points);
+    let mut body = lettering(82.0, LEFT, 82.0, "Cal - PerfDiag");
+    body += &words(21.0, LEFT, 146.0, "Finds out why your games stutter.", "#f4f4f4");
+    body += &words(21.0, LEFT, 176.0, "A tiny Windows app, written entirely in Rust.", "#a3a5a7");
+    let own = env!("CARGO_PKG_VERSION");
+    body += &words(21.0, RIGHT - width(Face::Text, 21.0, own), 146.0, own, "#a3a5a7");
+    for part in [0.0, 0.5, 1.0] {
+        write!(body, r##"<path d="M{LEFT} {:.1}h{WIDE}" stroke="#2a2c2e"/>"##, 322.0 - part * 118.0).unwrap();
+    }
+    write!(body, r##"<g class="g"><path class="l" pathLength="1" d="{line}" stroke="#686b6e" stroke-width="1.6" stroke-linejoin="round"/>"##).unwrap();
+    let mut css = String::new();
+    for (n, (i, tall)) in SPIKES.into_iter().enumerate() {
+        // It lights up at the moment when the tip has passed it.
+        let at = far[i + 1] / all * DRAWN * 100.0;
+        let (ink, more) = if tall == 1.0 { ("#e8adaa", " h") } else { ("#f4f4f4", "") };
+        write!(body, r#"<path class="s s{n}{more}" d="{}" stroke="{ink}" stroke-width="2.2" stroke-linejoin="round"/>"#, path(&points[i - 1..i + 2])).unwrap();
+        write!(css, ".s{n}{{animation-name:s{n}}}@keyframes s{n}{{0%,{at:.2}%{{opacity:0}}{:.2}%,100%{{opacity:1}}}}", at + 0.6).unwrap();
+    }
+    let end = DRAWN * 100.0;
+    write!(body, r##"</g><circle class="t" r="4.5" fill="#f4f4f4" opacity="0"/>"##).unwrap();
+    let label = format!("Cal - PerfDiag {own}. Finds out why your games stutter. A tiny Windows app, written entirely in Rust.");
+    format!(
+        r##"<!-- Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty. SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} 350" fill="none" role="img" aria-label="{label}"><style>.b{{animation:b 5s linear infinite}}@keyframes b{{0%,16%,100%{{stroke:#f4f4f4}}8%{{stroke:#8d9093}}}}.l,.s,.t,.g{{animation:{LONG}s linear infinite}}.l{{stroke-dasharray:1;animation-name:l}}@keyframes l{{0%{{stroke-dashoffset:1}}{end}%,100%{{stroke-dashoffset:0}}}}.g{{animation-name:g}}@keyframes g{{0%,95%{{opacity:1}}100%{{opacity:0}}}}.t{{offset-path:path('{line}');offset-rotate:0deg;animation-name:t}}@keyframes t{{0%{{offset-distance:0%;opacity:1}}{end}%{{offset-distance:100%;opacity:1}}{:.2}%,100%{{offset-distance:100%;opacity:0}}}}{css}@media(prefers-reduced-motion:reduce){{*{{animation:none!important}}}}</style><rect x=".5" y=".5" width="{}" height="349" rx="12" fill="#151617" stroke="#2a2c2e"/>{body}</svg>
+"##, end + 3.0, W - 1.0)
+}
+
+/// Where the stutters of the sample session are, of 320 frames, and how high they reach.
+const SPIKES: [(usize, f32); 9] =
+    [(32, 0.4), (64, 0.3), (92, 0.6), (128, 0.32), (160, 0.42), (192, 0.3), (224, 1.0), (256, 0.5), (288, 0.48)];
+
+fn session(right: f32, bottom: f32, high: f32) -> Vec<(f32, f32)> {
+    let tall = |i: usize| SPIKES.iter().find(|s| s.0 == i).map_or(0.09 + (i * 37 % 11) as f32 * 0.006, |s| s.1);
+    (0..320).map(|i| (LEFT + i as f32 / 319.0 * (right - LEFT), bottom - tall(i) * high)).collect()
 }
 
 /// A session as the report shows it, with one stutter chosen.
 fn timeline(c: &mut Canvas, bottom: f32) {
-    let step = WIDE / 80.0;
-    for col in 0..80 {
-        let tall = match col {
-            8 | 40 => 4,
-            16 | 32 | 48 => 3,
-            23 => 6,
-            56 => 10,
-            64 | 72 => 5,
-            _ => 1 + usize::from(col * 7 % 5 == 0),
-        };
-        for row in 0..10 {
-            let ink = if tall == 10 { CORAL } else if tall > 2 { LIT } else { CALM };
-            let (r, ink) = if row < tall { (3.4, ink) } else { (1.2, LINE) };
-            c.circle(LEFT + (col as f32 + 0.5) * step, bottom - row as f32 * step, r, ink);
-        }
+    const HIGH: f32 = 100.0;
+    for part in [0.0, 0.5, 1.0] {
+        c.rule(LEFT, bottom - part * HIGH, WIDE, 1.0, LINE);
+    }
+    let points = session(RIGHT, bottom, HIGH);
+    c.line(&points, 1.6, CALM);
+    for (i, tall) in SPIKES {
+        c.line(&points[i - 1..i + 2], 2.2, if tall == 1.0 { CORAL } else { LIT });
     }
 }
 
@@ -162,19 +165,19 @@ fn news() -> Canvas {
     let w = (WIDE - GAP) / 2.0;
     let place = |i: usize| Rect::new(LEFT + (i % 2) as f32 * (w + GAP), 94.0 + (i / 2) as f32 * ROW, w, TALL);
 
-    keys(&mut c, place(0));
-    part(&mut c, place(1), 64.0, |a| a.act(Act::Go(Screen::Live)));
+    part(&mut c, place(0), 384.0, |a| a.act(Act::Go(Screen::Live)));
+    scene(&mut c, place(1), &built_in(1), 18.0);
     part(&mut c, place(2), 134.0, |a| a.act(Act::Go(Screen::Report)));
-    part(&mut c, place(3), 226.0, |a| {
-        (a.live.exclusive, a.inside) = (true, Inside::Ready);
-        a.act(Act::Go(Screen::Whole));
+    part(&mut c, place(3), 434.0, |a| {
+        a.update = Update::Newest;
+        a.act(Act::Go(Screen::Settings));
     });
 
     let cards = [
-        ("On your Stream Deck", "Live figures on the keys, and keys for the overlay, the next preset, recording and the window."),
-        ("The game's real name", "It comes from Steam, Epic, GOG, Xbox or EA first, so a short file name becomes the full title."),
-        ("Loading is not a stutter", "Loading screens are found and left out of stutters, average FPS and lows."),
-        ("Exclusive fullscreen", "If you allow it for a game, the overlay is drawn inside it. Online games may ban you for that."),
+        ("Upscaling and frame gen", "See DLSS, FSR or XeSS while you play, and how many FPS the game makes by itself."),
+        ("GPU use from the driver", "NVIDIA cards are read through their own driver, as Windows' counter can stand still for seconds."),
+        ("Lines, not dots", "Reports and overlays draw frame times as a line too, so every spike is easy to read."),
+        ("Check for updates", "A button in Settings asks GitHub for the newest release. It never asks by itself."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let r = place(i);
@@ -182,6 +185,30 @@ fn news() -> Canvas {
         c.frame(r, 6.0, 1.0, EDGE);
         say(&mut c, 21.0, r.x, r.bottom() + 28.0, title, LIT);
         wrap(&mut c, 16.0, r.x, r.bottom() + 58.0, w - 10.0, text, MUTED);
+    }
+    c
+}
+
+/// What the Stream Deck plugin puts on the keys.
+fn deck() -> Canvas {
+    let mut c = panel(W, 312.0);
+    head(&mut c, "Stream Deck");
+    let r = Rect::new(LEFT, 94.0, 396.0, 182.0);
+    keys(&mut c, r);
+    c.corners(r, 6.0, PANEL);
+    c.frame(r, 6.0, 1.0, EDGE);
+    let kinds = [
+        ("Live reading", "any figure"),
+        ("Overlay", "show or hide it"),
+        ("Next preset", "change its look"),
+        ("Record", "start or stop"),
+        ("Open PerfDiag", "bring it back"),
+    ];
+    for (i, (name, does)) in kinds.into_iter().enumerate() {
+        let mid = 111.0 + i as f32 * 37.0;
+        c.circle(r.right() + 33.0, mid, 4.0, LIT);
+        say(&mut c, 19.0, r.right() + 50.0, mid, name, LIT);
+        say(&mut c, 17.0, r.right() + 206.0, mid, does, MUTED);
     }
     c
 }
@@ -205,14 +232,13 @@ fn rust() -> Canvas {
     let facts = [
         ("100%", "of the app is Rust, even the renderer"),
         ("1", "library in the exe, windows-sys"),
-        ("962 KB", "for one portable exe"),
-        ("7 MB", "of RAM while it waits for a game"),
-        ("0%", "of the CPU while it waits for a game"),
+        ("1 MB", "for the whole app, in one exe"),
+        ("0", "drivers, services and accounts"),
     ];
     for (i, (big, small)) in facts.into_iter().enumerate() {
-        let x = LEFT + i as f32 * WIDE / 5.0;
+        let x = LEFT + i as f32 * WIDE / 4.0;
         c.text(Face::Dots, 36.0, x, 114.0, big, LIT);
-        wrap(&mut c, 16.0, x, 150.0, WIDE / 5.0 - 14.0, small, MUTED);
+        wrap(&mut c, 16.0, x, 150.0, WIDE / 4.0 - 24.0, small, MUTED);
     }
     c
 }
@@ -222,9 +248,9 @@ fn does() -> Canvas {
     head(&mut c, "What it does");
     let cards = [
         ("Finds the game", "In about two seconds, in a window, borderless or fullscreen."),
-        ("Measures it", "FPS, 1% and 0.1% lows, CPU, RAM, disk, and GPU use, heat, clock, power and memory."),
+        ("Measures it", "FPS and lows, CPU, RAM, disk, GPU use, heat, clock, power and memory, upscaling and frame gen."),
         ("Explains each stutter", "A background app, full memory, slow storage, heat, or a CPU or GPU limit. It says so when the cause is unclear."),
-        ("Stays out of the way", "No installer, driver or account. Nothing is loaded into a game unless you allow it for that game."),
+        ("Stays out of the way", "No driver, service or account. Nothing is loaded into a game unless you allow it for that game."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let (x, y) = (LEFT + (i % 2) as f32 * (WIDE + 32.0) / 2.0, 108.0 + (i / 2) as f32 * 112.0);
@@ -313,7 +339,7 @@ fn usage() -> Canvas {
     let mut c = panel(W, 452.0);
     head(&mut c, "Use it");
     let steps = [
-        ("Open it", "Run Cal-PerfDiag.exe and allow admin rights, which reading frame times needs."),
+        ("Open it", "Start Cal - PerfDiag and allow admin rights, which reading frame times needs."),
         ("Play", "Leave it running. The overlay shows over windowed and borderless games, even while you use another window."),
         ("Read the report", "Close the game to see where it stuttered, and why."),
     ];
@@ -356,30 +382,16 @@ fn licence() -> Canvas {
     c
 }
 
-fn save(c: &Canvas, name: &str) {
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/readme");
-    std::fs::create_dir_all(&folder).unwrap();
-    let file = std::fs::File::create(folder.join(name).with_extension("png")).unwrap();
-    let mut e = png::Encoder::new(file, c.w as u32, c.h as u32);
-    e.set_color(png::ColorType::Rgba);
-    e.set_compression(png::Compression::High);
-    // PNG keeps colours apart from how see-through they are. The canvas has them multiplied.
-    let bytes: Vec<u8> = c.px.iter().flat_map(|&p| {
-        let a = p >> 24;
-        let part = |shift: u32| ((p >> shift & 255) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8;
-        [part(16), part(8), part(0), a as u8]
-    }).collect();
-    e.write_header().unwrap().write_image_data(&bytes).unwrap();
-}
-
 #[test]
 #[ignore = "writes the pictures for README.md"]
 fn readme() {
-    save(&banner(), "banner");
+    std::fs::write(folder().join("banner.svg"), banner()).unwrap();
     save(&release(), "release");
     save(&news(), "news");
     save(&button("Download", true), "download");
+    save(&button("Portable", false), "portable");
     save(&button("Build", false), "build");
+    save(&deck(), "deck");
     save(&rust(), "rust");
     save(&does(), "does");
     save(&screens(), "screens");
