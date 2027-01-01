@@ -1,27 +1,28 @@
 <p align="center">
-<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest"><img src="assets/readme/banner.svg" width="100%" alt="Cal - PerfDiag 0.5.5. Finds out why your games stutter. A tiny Windows app, written entirely in Rust."></a>
+<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/tag/v0.5.5"><img src="assets/readme/banner.svg" width="100%" alt="Cal - PerfDiag 0.5.5. Finds out why your games stutter. A tiny Windows app, written entirely in Rust."></a>
 </p>
 <p align="center">
-<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag-Setup.exe"><img src="assets/readme/download.png" width="32%" alt="Download the installer"></a>
-<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag.exe"><img src="assets/readme/portable.png" width="32%" alt="Portable version"></a>
+<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag-Setup.exe"><img src="assets/readme/download.png" width="32%" alt="Download the installer"></a>
+<a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag.exe"><img src="assets/readme/portable.png" width="32%" alt="Portable version"></a>
 <a href="BUILD.md"><img src="assets/readme/build.png" width="32%" alt="Build it yourself"></a>
 </p>
 <p align="center">For 64-bit Windows 10 and 11. Free and open source.</p>
+<p align="center"><b>0.5.5 is a beta</b>, tried on fewer PCs and games so far. The steadier version is <a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/tag/v0.3.0">0.3.0</a>.</p>
 
 PerfDiag finds the game you are playing, records every frame, and tells you when it stuttered and what was likely behind it: a background app, full memory, slow storage, heat, or a limit of your CPU or GPU.
 
 <p align="center"><img src="assets/readme/does.png" width="100%" alt="What it does. Finds the game in about two seconds, in a window, borderless or fullscreen. Measures FPS and lows, CPU, RAM, disk, GPU use, heat, clock, power and memory, upscaling and frame gen. Explains each stutter: a background app, full memory, slow storage, heat, or a CPU or GPU limit, and says so when the cause is unclear. Stays out of the way: no driver, service or account, and nothing is loaded into a game unless you allow it for that game."></p>
 <p align="center"><img src="assets/readme/screens.png" width="100%" alt="Screens, drawn by the app itself with sample data: the Live tab, the Report tab, the Overlay tab, and the overlay editor with its font list."></p>
 <p align="center"><a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/tag/v0.5.5"><img src="assets/readme/news.png" width="100%" alt="New in 0.5.5. Simpler reports: each line gives its answer at once and opens a page with the rest. Settings to try: choose performance, quality or stability, and get a few settings to try, each with what was measured. What changed: every report is set next to your last five games of the same title. Expected FPS: see how a game will probably run on this PC, also before you have played it."></a></p>
-<p align="center"><a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag-Setup.exe"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/installer-still.png"><img src="assets/readme/installer.png" width="100%" alt="The installer at work: the version number turns into a liquid, flows through the window and comes together again. You choose first: the folder, the Start menu, the desktop and the Stream Deck keys. It updates in place: it closes PerfDiag for you, and your settings and recordings stay. It leaves cleanly: remove it in Windows' settings, and your recordings stay unless you say otherwise."></picture></a></p>
+<p align="center"><a href="https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag-Setup.exe"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/installer-still.png"><img src="assets/readme/installer.png" width="100%" alt="The installer at work: the version number turns into a liquid, flows through the window and comes together again. You choose first: the folder, the Start menu, the desktop and the Stream Deck keys. It updates in place: it closes PerfDiag for you, and your settings and recordings stay. It leaves cleanly: remove it in Windows' settings, and your recordings stay unless you say otherwise."></picture></a></p>
 
 ## Get it
 
 | File | What it is |
 |:--|:--|
-| [**Cal-PerfDiag-Setup.exe**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag-Setup.exe) | The installer, for most people. It holds the app and the Stream Deck keys |
-| [**Cal-PerfDiag.exe**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag.exe) | The app on its own. Put it in any folder and open it |
-| [**Cal-PerfDiag.streamDeckPlugin**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/latest/download/Cal-PerfDiag.streamDeckPlugin) | The Stream Deck keys on their own |
+| [**Cal-PerfDiag-Setup.exe**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag-Setup.exe) | The installer, for most people. It holds the app and the Stream Deck keys |
+| [**Cal-PerfDiag.exe**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag.exe) | The app on its own. Put it in any folder and open it |
+| [**Cal-PerfDiag.streamDeckPlugin**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag.streamDeckPlugin) | The Stream Deck keys on their own |
 
 > [!NOTE]
 > The files are not signed, so Windows may say that it does not know the publisher. PerfDiag also asks for admin rights at each start, because reading frame times needs them.
@@ -141,7 +142,7 @@ If a game has no such setting, PerfDiag can load a small DLL into it that draws 
 
 - Settings and recordings stay on your PC, in `Cal-PerfDiag-data` beside the app.
 - PerfDiag only goes online when you ask it to, and sends nothing about your PC:
-  - **Check for updates** asks GitHub for the newest version. It downloads nothing. A newer version opens in your browser.
+  - **Check for updates** asks GitHub for the newest version. It downloads nothing. A newer version opens in your browser. It does not offer betas.
   - A search for a game under **Expected FPS** sends Steam what you typed and which game you picked. Typing alone sends nothing.
 - Closing the window hides it to an icon by the clock, where it keeps recording. Right-click the icon and choose **Quit**, or switch off **Keep running when closed** in Settings.
 - To record only when you say so, switch off **Record games by default** in Settings.
