@@ -639,7 +639,7 @@ pub mod tests {
 
     #[test]
     fn it_knows_what_is_installed() {
-        for (version, button) in [(None, "Install"), (Some("0.2.0"), "Update to 0.3.0"), (Some(VERSION), "Install again"), (Some("0.10.0"), "Go back to 0.3.0")] {
+        for (version, button) in [(None, "Install"), (Some("0.2.0"), "Update to 0.5.5"), (Some(VERSION), "Install again"), (Some("0.10.0"), "Go back to 0.5.5")] {
             let mut s = setup(version, false);
             assert_eq!(s.go(&Page::Ready), button);
             picture(&mut s, 1.0);

@@ -5,7 +5,7 @@
   "Description": "Shows live figures from Cal - PerfDiag on your keys, and controls its overlay, presets and recording. PerfDiag has to be running.",
   "Author": "CalLabsAI",
   "URL": "https://github.com/CalLabsAI/Cal-PerfDiag",
-  "Version": "0.3.0.0",
+  "Version": "0.5.5.0",
   "Icon": "images/plugin",
   "Category": "PerfDiag",
   "CategoryIcon": "images/category",

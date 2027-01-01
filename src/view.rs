@@ -1,12 +1,14 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
 //! Draws every screen, and records where each control is.
+use crate::advice::{self, GOALS};
 use crate::app::*;
 use crate::font::{self, Face};
 use crate::inject::Inside;
 use crate::model::*;
 use crate::overlay::Plan;
 use crate::paint::{Canvas, LOGO, Rect};
+use crate::steam::Steam;
 use crate::update::{OWN, Update};
 
 /// The colours of the app window.
@@ -76,6 +78,7 @@ const LEFT: f32 = 20.0;
 const RIGHT: f32 = WIDTH - 20.0;
 const WIDE: f32 = RIGHT - LEFT;
 const BUTTON: f32 = 32.0;
+const MENU_ROW: f32 = 44.0;
 
 struct View<'a> {
     c: &'a mut Canvas,
@@ -101,7 +104,12 @@ pub fn draw(app: &App, c: &mut Canvas) -> Frame {
     match app.screen {
         Screen::Live => v.live(y),
         Screen::Report => v.report(y),
+        Screen::Stutters => v.stutters(y),
         Screen::Details => v.details(y),
+        Screen::Suggestions => v.suggestions(y),
+        Screen::Changes => v.changes(y),
+        Screen::Errors => v.errors(y),
+        Screen::Expected => v.expected(y),
         Screen::Sessions => v.sessions(y),
         Screen::Overlay => v.overlay(y),
         Screen::Whole => v.whole(y),
@@ -162,10 +170,15 @@ impl View<'_> {
     }
 
     fn button(&mut self, act: Act, s: &str) -> f32 {
-        let r = Rect::new(LEFT, self.end - BUTTON, font::width(Face::Text, S, s) + 30.0, BUTTON);
+        self.button_at(LEFT, 15.0, act, s)
+    }
+
+    /// Returns where the button ends.
+    fn button_at(&mut self, x: f32, pad: f32, act: Act, s: &str) -> f32 {
+        let r = Rect::new(x, self.end - BUTTON, font::width(Face::Text, S, s) + 2.0 * pad, BUTTON);
         let hot = self.hit(act, r);
         self.c.frame(r, 4.0, 1.0, if hot { self.ink.calm } else { self.ink.outline });
-        self.say(LEFT + 15.0, r.mid(), s, if hot { self.ink.strong } else { self.ink.text });
+        self.say(x + pad, r.mid(), s, if hot { self.ink.strong } else { self.ink.text });
         r.right()
     }
 
@@ -317,6 +330,9 @@ impl View<'_> {
             };
             self.say(LEFT, y + 9.5, title, ink.text);
             self.say(LEFT, y + 34.0, &note, ink.muted);
+            if live.problem.is_none() && !self.app.entries.is_empty() {
+                self.button(Act::Go(Screen::Expected), "Expected performance");
+            }
             return;
         }
         self.c.text_fit(S, LEFT, y + 9.5, 230.0, &live.game, ink.text);
@@ -406,9 +422,15 @@ impl View<'_> {
             let here = s.stutters.iter().enumerate().filter(|(_, e)| e.at / 10 == x);
             if let Some((i, e)) = here.max_by_key(|&(i, e)| (i == picked, fits(e.cause), e.ms)) {
                 let spot = Rect::new((place(e.at) - 9.0).max(0.0), r.y, 18.0, r.h);
-                self.put(Act::Mark(i as u16), spot, i == picked);
+                // On the report it only opens the page, as the line below the graph does too.
+                self.put(Act::Mark(i as u16), spot, i == picked && self.app.screen != Screen::Report);
             }
         }
+        let y = r.bottom() + 19.0;
+        let hint = if s.loading > 0 { format!("Frame time, without {} of loading", clock(s.loading)) } else { "Frame time".into() };
+        self.c.text(Face::Text, 12.0, r.x, y, "0:00", ink.muted);
+        self.c.text(Face::Text, 12.0, r.x + (r.w - font::width(Face::Text, 12.0, &hint)) / 2.0, y, &hint, ink.muted);
+        self.c.text_right(Face::Text, 12.0, r.right(), y, &clock(s.seconds), ink.muted);
     }
 
     fn report(&mut self, y: f32) {
@@ -429,7 +451,7 @@ impl View<'_> {
 
         self.big(72.0, LEFT, y + 81.0, &s.average.to_string());
         self.say(LEFT, y + 129.5, "Average FPS", ink.muted);
-        self.say_right(RIGHT, y + 55.0, &s.boost, ink.muted);
+        self.boost(y + 55.0, LEFT + font::width(Face::Dots, 72.0, &s.average.to_string()) + 14.0, &s.boost);
         let mut right = RIGHT;
         for (n, name) in [(s.stutters.len() as u32, "Stutters"), (s.low01, "0.1% low"), (s.low, "1% low")] {
             let x = right - font::width(Face::Text, S, name);
@@ -438,59 +460,117 @@ impl View<'_> {
             right = x - 28.0;
         }
 
-        let r = Rect::new(LEFT, y + 164.0, WIDE - 60.0, 70.0);
-        self.timeline(r, s);
-        self.c.text(Face::Text, 12.0, LEFT, y + 253.0, "0:00", ink.muted);
-        let mut hint = "Frame time".to_string();
-        if s.loading > 0 {
-            hint = format!("Frame time, without {} of loading", clock(s.loading));
-        }
-        let x = r.x + (r.w - font::width(Face::Text, 12.0, &hint)) / 2.0;
-        self.c.text(Face::Text, 12.0, x, y + 253.0, &hint, ink.muted);
-        self.c.text_right(Face::Text, 12.0, r.right(), y + 253.0, &clock(s.seconds), ink.muted);
+        self.timeline(Rect::new(LEFT, y + 164.0, WIDE - 60.0, 70.0), s);
 
+        // Each line gives its answer at once, and opens the page with the rest.
+        let found = s.found();
+        let stutters = found.first().map_or("None".into(), |(cause, n)| format!("{}, {n} of {}", cause.name(), s.stutters.len()));
+        let some = |n: usize, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
+        let suggestions = match advice::suggest(s, self.app.opts.goal).len() {
+            0 => "Nothing to change".into(),
+            n => format!("{} to try", some(n, "setting")),
+        };
+        let errors = match &s.errors {
+            None => "Not searched".into(),
+            Some(e) if e.is_empty() => "None found".into(),
+            Some(e) => format!("{} in its logs", some(e.len(), "error")),
+        };
+        let menu = [
+            ("Stutters", stutters, Screen::Stutters),
+            ("Suggestions", suggestions, Screen::Suggestions),
+            ("Changes", self.app.past.headline.into(), Screen::Changes),
+            ("Errors", errors, Screen::Errors),
+            ("Details", "CPU, GPU and memory".into(), Screen::Details),
+        ];
         let mut row = y + 276.0;
+        for (name, answer, to) in menu {
+            let r = Rect::new(LEFT, row, WIDE, MENU_ROW);
+            self.rule(row);
+            let hot = self.hit(Act::Go(to), r);
+            self.say(LEFT, r.mid(), name, if hot { ink.strong } else { ink.text });
+            self.say_right(RIGHT - 18.0, r.mid(), &answer, if hot { ink.strong } else { ink.muted });
+            self.arrow(RIGHT - 5.0, r.mid(), false, if hot { ink.strong } else { ink.soft });
+            row += MENU_ROW;
+        }
+        self.rule(row);
+        let text = match self.app.exported {
+            None => "Export this report",
+            Some(true) => "Exported",
+            Some(false) => "Could not export here",
+        };
+        self.button(Act::Export, text);
+    }
+
+    /// Where the game stuttered, and what was likely behind each time.
+    fn stutters(&mut self, y: f32) {
+        let ink = self.ink;
+        let x = self.back(y);
+        let x = self.say(x + 12.0, y + 15.0, "Stutters", ink.text);
+        let Some(s) = &self.app.report else { return };
+        self.c.text_fit(S, x + 16.0, y + 15.0, RIGHT - x - 16.0, &s.title, ink.muted);
+        self.timeline(Rect::new(LEFT, y + 50.0, WIDE - 60.0, 110.0), s);
+        let y = y + 206.0;
+        let Some(e) = s.stutters.get(self.app.picked) else {
+            self.rule(y);
+            self.say(LEFT, y + 24.0, "No stutters in this session.", ink.text);
+            return;
+        };
+        self.say(LEFT, y + 10.0, &format!("{} ms frame", e.ms), ink.hot);
+        self.say_right(RIGHT, y + 10.0, &format!("at {}", clock(e.second)), ink.muted);
+        self.c.text_fit(S, LEFT, y + 33.0, WIDE, &e.note, ink.text);
+        self.c.text_fit(S, LEFT, y + 52.0, WIDE, &e.tip, ink.muted);
+
+        self.say(LEFT, y + 92.0, "Likely causes", ink.muted);
+        let mut row = y + 110.0;
         for (cause, count) in s.found().into_iter().take(5) {
-            let r = Rect::new(LEFT, row, WIDE, 33.0);
+            let r = Rect::new(LEFT, row, WIDE, 34.0);
             let hot = self.hit(Act::Why(cause), r);
             let on = self.app.why.is_none_or(|w| w == cause);
             let shade = if hot { ink.strong } else if on { ink.text } else { ink.muted };
             self.rule(row);
             self.say(LEFT, r.mid(), cause.name(), shade);
             self.say_right(RIGHT, r.mid(), &count.to_string(), shade);
-            row += 33.0;
+            row += 34.0;
         }
         self.rule(row);
-        if let Some(e) = s.stutters.get(self.app.picked) {
-            self.say(LEFT, row + 24.0, &format!("{} ms frame", e.ms), ink.hot);
-            self.say_right(RIGHT, row + 24.0, &format!("at {}", clock(e.second)), ink.muted);
-            self.c.text_fit(S, LEFT, row + 47.0, WIDE, &e.note, ink.text);
-            self.c.text_fit(S, LEFT, row + 66.0, WIDE, &e.tip, ink.muted);
-        } else {
-            self.say(LEFT, row + 24.0, "No stutters in this session.", ink.text);
+        self.say(LEFT, self.end - 8.0, "Click a line in the graph, or a cause, to see what happened.", ink.muted);
+    }
+
+    /// The way back to the report. Returns where the word ends.
+    fn back(&mut self, y: f32) -> f32 {
+        let w = font::width(Face::Text, S, "Back");
+        // The Report tab above does the same, so only that one takes part in the Tab order.
+        let hot = self.put(Act::Go(Screen::Report), Rect::new(LEFT - 4.0, y, w + 8.0, 30.0), false);
+        self.say(LEFT, y + 15.0, "Back", if hot { self.ink.strong } else { self.ink.muted })
+    }
+
+    /// The upscaler and the frame generation beside the average, which ends at `from`. They share a
+    /// line when there is room for both.
+    fn boost(&mut self, mid: f32, from: f32, boost: &[String; 2]) {
+        let words: Vec<&str> = boost.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+        let (line, room) = (words.join(", "), RIGHT - from);
+        let lines = if font::width(Face::Text, S, &line) <= room { vec![line.as_str()] } else { words };
+        let first = mid - (lines.len() - 1) as f32 * 9.0;
+        for (i, s) in lines.into_iter().enumerate() {
+            let x = (RIGHT - font::width(Face::Text, S, s)).max(from);
+            self.c.text_fit(S, x, first + i as f32 * 18.0, room, s, self.ink.muted);
         }
-        let x = self.button(Act::Go(Screen::Details), "Details");
-        let text = match self.app.exported {
-            None => "Export",
-            Some(true) => "Exported",
-            Some(false) => "Could not export here",
-        };
-        self.word(Act::Export, x + 20.0, self.end - BUTTON / 2.0, text, ink.muted);
     }
 
     /// Past reports, gathered by game and folded away, so that a long list stays short.
     fn sessions(&mut self, y: f32) {
         let (ink, app) = (self.ink, self.app);
         let groups = app.groups();
-        let (back, mid) = ("Back", y + 15.0);
-        let w = font::width(Face::Text, S, back);
-        // The Report tab above does the same, so only that one takes part in the Tab order.
-        let hot = self.put(Act::Go(Screen::Report), Rect::new(LEFT - 4.0, y, w + 8.0, 30.0), false);
-        self.say(LEFT, mid, back, if hot { ink.strong } else { ink.muted });
-        self.say(LEFT + w + 12.0, mid, "All reports", ink.text);
+        let mid = y + 15.0;
+        let x = self.back(y);
+        let x = self.say(x + 12.0, mid, "All reports", ink.text);
         let some = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
         let total = format!("{}, {}", some(app.entries.len(), "report"), some(groups.len(), "game"));
-        self.say_right(RIGHT, mid, &total, ink.muted);
+        self.say(x + 12.0, mid, &total, ink.muted);
+        if !groups.is_empty() {
+            let link = "Expected FPS";
+            self.word(Act::Go(Screen::Expected), RIGHT - font::width(Face::Text, S, link), mid, link, ink.text);
+        }
 
         let open = app.open.and_then(|g| groups.get(g)).map_or(0, |g| g.1.len());
         let rows = groups.len() + app.listed(open) + usize::from(app.listed(open) < open);
@@ -541,7 +621,7 @@ impl View<'_> {
 
     fn details(&mut self, y: f32) {
         let ink = self.ink;
-        let x = self.word(Act::Go(Screen::Report), LEFT, y + 15.0, "Back", ink.muted);
+        let x = self.back(y);
         self.say(x + 12.0, y + 15.0, "Details", ink.text);
         let Some(s) = &self.app.report else { return };
         let (at, second) = s.stutters.get(self.app.picked).map_or((0, 0), |e| (e.at, e.second));
@@ -565,6 +645,208 @@ impl View<'_> {
         let y = self.table(y + 251.0, &[0.0, 0.4, 0.8], &head, s.evidence.iter().take(4).map(|r| &r[..]));
         let head = ["Unusual app", "Usual", "Peak", "RAM"];
         self.table(y + 14.0, &[0.0, 0.4, 0.6, 0.8], &head, s.apps.iter().take(2).map(|r| &r[..]));
+    }
+
+    /// Settings to try, for what matters most to the player.
+    fn suggestions(&mut self, y: f32) {
+        let (ink, goal) = (self.ink, self.app.opts.goal);
+        let x = self.back(y);
+        let x = self.say(x + 12.0, y + 15.0, "Suggestions", ink.text);
+        let Some(s) = &self.app.report else { return };
+        self.c.text_fit(S, x + 16.0, y + 15.0, RIGHT - x - 16.0, &s.title, ink.muted);
+
+        self.say(LEFT, y + 52.0, "What matters most to you?", ink.muted);
+        let mut x = LEFT;
+        for (i, name) in GOALS.iter().enumerate() {
+            let (act, on) = (Act::Goal(i as u8), goal == i as u8);
+            let r = Rect::new(x, y + 66.0, font::width(Face::Text, S, name) + 30.0, 30.0);
+            let hot = self.hit(act, r);
+            self.mark(x + 7.0, r.mid(), on);
+            self.say(x + 20.0, r.mid(), name, if hot { ink.strong } else if on { ink.text } else { ink.muted });
+            x = r.right() + 14.0;
+        }
+
+        let mut row = y + 112.0;
+        let list = advice::suggest(s, goal);
+        if list.is_empty() {
+            let [what, why] = advice::nothing(s, goal);
+            self.rule(row);
+            self.say(LEFT, row + 24.0, what, ink.text);
+            self.say(LEFT, row + 46.0, why, ink.muted);
+            return;
+        }
+        for a in &list {
+            self.rule(row);
+            self.say(LEFT, row + 20.0, a.setting, ink.text);
+            self.say_right(RIGHT, row + 20.0, &a.change, ink.text);
+            self.c.text_fit(S, LEFT, row + 41.0, WIDE, &a.why, ink.muted);
+            row += 60.0;
+        }
+        self.rule(row);
+        self.say(LEFT, self.end - 8.0, "Not every game has all of these. Change one at a time.", ink.muted);
+    }
+
+    /// What changed since earlier games of the same title.
+    fn changes(&mut self, y: f32) {
+        let ink = self.ink;
+        let x = self.back(y);
+        let x = self.say(x + 12.0, y + 15.0, "Changes", ink.text);
+        let Some(s) = &self.app.report else { return };
+        self.c.text_fit(S, x + 16.0, y + 15.0, RIGHT - x - 16.0, &s.title, ink.muted);
+
+        let past = &self.app.past;
+        self.say(LEFT, y + 52.0, past.headline, ink.text);
+        self.say(LEFT, y + 74.0, &past.with, ink.muted);
+        if past.rows.is_empty() {
+            return;
+        }
+        let cols = [0.0, 0.39, 0.57, 0.75].map(|at| LEFT + at * WIDE);
+        let mut row = y + 92.0;
+        for (x, s) in cols.iter().zip(["", "Usual", "This time", "Change"]) {
+            self.c.text(Face::Text, 12.0, *x, row + 15.5, s, ink.muted);
+        }
+        row += 32.0;
+        for r in &past.rows {
+            self.rule(row);
+            // What stayed the same steps back.
+            let shade = if matches!(r[3].as_str(), "Similar" | "") { ink.muted } else { ink.text };
+            for (i, (x, s)) in cols.iter().zip(r).enumerate() {
+                let end = cols.get(i + 1).copied().unwrap_or(RIGHT + 8.0);
+                self.c.text_fit(S, *x, row + 17.0, end - x - 8.0, s, shade);
+            }
+            row += 34.0;
+        }
+        self.rule(row);
+        if let Some([why, tip]) = &past.fix {
+            self.say(LEFT, row + 26.0, "It may be this", ink.muted);
+            self.c.text_fit(S, LEFT, row + 50.0, WIDE, why, ink.text);
+            self.c.text_fit(S, LEFT, row + 72.0, WIDE, tip, ink.muted);
+        }
+    }
+
+    /// What the game wrote to its own logs while it was played.
+    fn errors(&mut self, y: f32) {
+        let ink = self.ink;
+        let x = self.back(y);
+        let x = self.say(x + 12.0, y + 15.0, "Errors", ink.text);
+        let Some(s) = &self.app.report else { return };
+        self.c.text_fit(S, x + 16.0, y + 15.0, RIGHT - x - 16.0, &s.title, ink.muted);
+        let none = match &s.errors {
+            None => Some(["The logs were not searched", "This was recorded by an older version, or cut short."]),
+            Some(e) if e.is_empty() => Some(["No error found", "The game's logs show none, or it keeps no logs."]),
+            _ => None,
+        };
+        if let Some([what, why]) = none {
+            self.say(LEFT, y + 52.0, what, ink.text);
+            self.say(LEFT, y + 74.0, why, ink.muted);
+            return;
+        }
+        let mut row = y + 40.0;
+        for e in s.errors.iter().flatten() {
+            self.rule(row);
+            // Most lines fit in two, and the start says the most.
+            let mut first = String::new();
+            let mut rest = e.line.split_inclusive(' ').peekable();
+            while let Some(word) = rest.next_if(|w| first.is_empty() || font::width(Face::Text, S, &format!("{first}{w}")) <= WIDE) {
+                first += word;
+            }
+            let rest: String = rest.collect();
+            self.c.text_fit(S, LEFT, row + 19.0, WIDE, first.trim_end(), ink.text);
+            if !rest.is_empty() {
+                row += 18.0;
+                self.c.text_fit(S, LEFT, row + 19.0, WIDE, &rest, ink.text);
+            }
+            let times = if e.times > 1 { format!("{} times", e.times) } else { String::new() };
+            self.c.text_fit(S, LEFT, row + 39.0, WIDE - 90.0, &e.file, ink.muted);
+            self.say_right(RIGHT, row + 39.0, &times, ink.muted);
+            row += 56.0;
+        }
+        self.rule(row);
+        self.say(LEFT, self.end - 8.0, "From the game's own logs. Many errors there do no harm.", ink.muted);
+    }
+
+    /// A search through the recorded games, and how the chosen one will probably run.
+    fn expected(&mut self, y: f32) {
+        let (ink, app) = (self.ink, self.app);
+        let back = if app.expected.is_some() { Screen::Expected } else { Screen::Sessions };
+        let x = self.word(Act::Go(back), LEFT, y + 15.0, "Back", ink.muted);
+        self.say(x + 12.0, y + 15.0, "Expected performance", ink.text);
+        let r = Rect::new(LEFT, y + 42.0, WIDE, 30.0);
+        self.field(Act::Search, r, &app.search);
+        if app.search.is_empty() {
+            self.say(LEFT + 6.0, r.mid(), "Search for a game", ink.muted);
+        }
+        let y = y + 84.0;
+        let Some(e) = &app.expected else {
+            let (groups, found, online) = (app.groups(), app.matches(), app.online());
+            // The last line says how it stands with Steam, and searches there.
+            let nothing = found.is_empty() && online.is_empty();
+            let (last, press) = match &app.steam {
+                _ if app.search.trim().is_empty() => ("Type a name to search all games on Steam", false),
+                Steam::Unasked => ("Search all games on Steam", true),
+                Steam::Asking => ("Searching Steam", false),
+                Steam::Failed => ("Steam did not answer. Try again", true),
+                Steam::Found(_) if nothing => ("Steam has no game with that name", false),
+                Steam::Found(_) => ("", false),
+            };
+            let rows = found.len() + online.len() + usize::from(!last.is_empty());
+            let full = rows as f32 * PRESET_ROW;
+            let first = self.begin_list(Rect::new(LEFT, y, WIDE, full.min(self.end - y)), full);
+            for (n, &g) in found.iter().enumerate() {
+                let r = Rect::new(LEFT, first + n as f32 * PRESET_ROW, WIDE - 12.0, PRESET_ROW);
+                if n > 0 {
+                    self.rule(r.y);
+                }
+                let hot = self.hit(Act::Expect(g as u16), r);
+                let (game, own) = &groups[g];
+                self.c.text_fit(S, LEFT, r.mid(), 250.0, game, if hot { ink.strong } else { ink.text });
+                let count = if own.len() == 1 { "1 report".into() } else { format!("{} reports", own.len()) };
+                self.say_right(RIGHT - 12.0, r.mid(), &count, ink.muted);
+            }
+            let row = |n: usize| Rect::new(LEFT, first + n as f32 * PRESET_ROW, WIDE - 12.0, PRESET_ROW);
+            for (n, title) in online.iter().enumerate() {
+                let r = row(found.len() + n);
+                if r.y > first {
+                    self.rule(r.y);
+                }
+                let hot = self.hit(Act::Guess(n as u16), r);
+                self.c.text_fit(S, LEFT, r.mid(), 290.0, &title.name, if hot { ink.strong } else { ink.text });
+                self.say_right(RIGHT - 12.0, r.mid(), "On Steam", ink.muted);
+            }
+            if !last.is_empty() {
+                let r = row(rows - 1);
+                if rows > 1 {
+                    self.rule(r.y);
+                }
+                let hot = press && self.hit(Act::Online, r);
+                self.say(LEFT, r.mid(), last, if hot { ink.strong } else if press { ink.text } else { ink.muted });
+                if press {
+                    self.say_right(RIGHT - 12.0, r.mid(), "Enter", ink.muted);
+                }
+            }
+            self.end_list(first);
+            return;
+        };
+
+        let Some([fps, from, to]) = e.fps else {
+            self.say(LEFT, y + 14.0, if e.with.starts_with("Asking") { "One moment" } else { "No prediction" }, ink.text);
+            self.say(LEFT, y + 36.0, &e.with, ink.muted);
+            return;
+        };
+        self.big(72.0, LEFT, y + 40.0, &fps.to_string());
+        self.say(LEFT, y + 88.0, if e.guess { "Guessed FPS" } else { "Expected FPS" }, ink.muted);
+        self.say_right(RIGHT, y + 62.0, &format!("{from} to {to}"), ink.text);
+        self.say_right(RIGHT, y + 88.0, if e.guess { "Rough range" } else { "Likely range" }, ink.muted);
+        let mut row = y + 112.0;
+        for [name, mid, range] in &e.rows {
+            self.rule(row);
+            self.say(LEFT, row + 17.0, name, ink.muted);
+            self.say(LEFT + 0.45 * WIDE, row + 17.0, mid, ink.text);
+            self.say_right(RIGHT, row + 17.0, range, ink.muted);
+            row += 34.0;
+        }
+        self.rule(row);
+        self.say(LEFT, row + 24.0, &e.with, ink.muted);
     }
 
     fn table<'s>(&mut self, mut y: f32, cols: &[f32], head: &[&str], rows: impl Iterator<Item = &'s [String]>) -> f32 {
@@ -751,6 +1033,19 @@ impl View<'_> {
         self.switch(r.right(), r.mid(), on);
     }
 
+    /// A line of text to type into.
+    fn field(&mut self, act: Act, r: Rect, text: &str) {
+        let (ink, typing) = (self.ink, self.app.focus == Some(act));
+        self.put(act, r, true);
+        self.say(r.x, r.mid(), text, ink.text);
+        self.c.rule(r.x, r.bottom() - 1.0, r.w, 1.0, if typing { ink.text } else { ink.edge });
+        if typing {
+            let before: String = text.chars().take(self.app.caret).collect();
+            let at = r.x + font::width(Face::Text, S, &before);
+            self.c.fill(Rect::new(at, r.mid() - 9.0, 1.0, 18.0), ink.text);
+        }
+    }
+
     fn editor(&mut self, y: f32) {
         let ink = self.ink;
         let mid = y + 15.0;
@@ -758,15 +1053,7 @@ impl View<'_> {
         let name = &self.app.preset().name;
         if self.app.own_preset() {
             let r = Rect::new(x, y, RIGHT - x, 30.0);
-            let typing = self.app.focus == Some(Act::Name);
-            self.put(Act::Name, r, true);
-            self.say(x, mid, name, ink.text);
-            self.c.rule(x, y + 29.0, r.w, 1.0, if typing { ink.text } else { ink.edge });
-            if typing {
-                let before: String = name.chars().take(self.app.caret).collect();
-                let at = x + font::width(Face::Text, S, &before);
-                self.c.fill(Rect::new(at, mid - 9.0, 1.0, 18.0), ink.text);
-            }
+            self.field(Act::Name, r, name);
         } else {
             self.say(x, mid, name, ink.text);
         }
@@ -1074,6 +1361,7 @@ fn report_top(list: &[f32]) -> (f32, bool) {
 mod tests {
     use super::*;
     use crate::inject::Reason;
+    use crate::steam::{Answer, Ask, Title};
 
     fn show(app: &mut App, height: f32) -> Canvas {
         let scale = 1.25;
@@ -1113,7 +1401,7 @@ mod tests {
     #[test]
     fn every_screen_draws_at_every_size() {
         use Screen::*;
-        for screen in [Live, Report, Details, Sessions, Overlay, Whole, Readings, Text, Colours, Layout, Settings, Ignored] {
+        for screen in [Live, Report, Stutters, Details, Suggestions, Changes, Errors, Expected, Sessions, Overlay, Whole, Readings, Text, Colours, Layout, Settings, Ignored] {
             for (theme, height) in [(0, HEIGHT), (1, 300.0), (0, 1400.0)] {
                 let mut app = App::sample(Options { theme, ..Options::default() });
                 app.act(Act::Go(screen));
@@ -1133,7 +1421,7 @@ mod tests {
     #[test]
     fn a_new_user_sees_sensible_screens() {
         use Screen::*;
-        for screen in [Live, Report, Details, Sessions, Overlay, Settings, Ignored] {
+        for screen in [Live, Report, Stutters, Details, Suggestions, Changes, Errors, Expected, Sessions, Overlay, Settings, Ignored] {
             let mut app = App::new(Options::default());
             app.act(Act::Go(screen));
             show(&mut app, HEIGHT);
@@ -1151,12 +1439,13 @@ mod tests {
         s.stutters = (0..700)
             .map(|i| {
                 let (cause, note) = (CAUSES[i % 9], "A very long explanation that does not fit in the window at all".repeat(2));
-                Stutter { at: i * 599 / 699, second: i as u32, cause, ms: 40 + i as u32 % 50, note, tip: String::new() }
+                Stutter { at: i * 599 / 699, second: i as u32, cause, ms: 40 + i as u32 % 50, note, tip: String::new(), app: String::new() }
             })
             .collect();
-        app.set_report(Some(s));
+        app.set_report(Some(s), &[]);
         show(&mut app, HEIGHT);
         assert_eq!(app.frame.body_h, app.frame.body.h);
+        click(&mut app, Act::Go(Screen::Stutters));
         click(&mut app, Act::Why(Cause::Ram));
         app.focus = Some(Act::Mark(app.picked as u16));
         for _ in 0..699 {
@@ -1164,6 +1453,7 @@ mod tests {
         }
         show(&mut app, HEIGHT);
         assert_eq!((app.picked, app.focus), (699, Some(Act::Mark(699))));
+        click(&mut app, Act::Go(Screen::Report));
         click(&mut app, Act::Go(Screen::Details));
     }
 
@@ -1340,17 +1630,220 @@ mod tests {
         assert_eq!(app.scroll, 0.0);
     }
 
+    /// What stands beside the average stays clear of it, also with the longest names.
+    #[test]
+    fn the_average_has_its_place_to_itself() {
+        for (average, scale) in [(288, 1.0), (97, 1.25), (1234, 1.5)] {
+            let report = |boost: [&str; 2]| {
+                let mut app = start();
+                let mut s = sample::sessions().remove(0);
+                (s.average, s.boost) = (average, boost.map(String::from));
+                app.set_report(Some(s), &[]);
+                let mut c = Canvas::new((WIDTH * scale) as i32, (HEIGHT * scale) as i32, scale, Some(back(&app)));
+                draw(&app, &mut c);
+                c
+            };
+            let alone = report(["", ""]);
+            let number = LEFT + font::width(Face::Dots, 72.0, &average.to_string());
+            for boost in [
+                ["DLSS upscaling", "DLSS 4x frame gen"],
+                ["FSR, DLSS, XeSS upscaling", "XeSS 3x frame gen"],
+                ["WWWWWWWWWWWWWWWWWWWW upscaling", "WWWWWWWWWWWWWWWWWWWW frame gen"],
+            ] {
+                let with = report(boost);
+                let changed = (0..with.px.len()).filter(|&i| with.px[i] != alone.px[i]).map(|i| i as i32 % with.w);
+                let first = changed.min().expect("it is shown") as f32 / scale;
+                assert!(first >= number, "{boost:?} starts at {first}, but {average} ends at {number}");
+            }
+        }
+    }
+
+    #[test]
+    fn suggestions_follow_what_matters_most() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Suggestions));
+        let pictures = [0, 1, 2].map(|i| {
+            click(&mut app, Act::Goal(i));
+            assert_eq!(app.opts.goal, i);
+            show(&mut app, HEIGHT).px
+        });
+        assert!(pictures[0] != pictures[1] && pictures[1] != pictures[2]);
+        app.key(Key::Escape);
+        assert_eq!((app.screen, app.opts.goal), (Screen::Report, 2));
+    }
+
+    #[test]
+    fn changes_are_against_the_games_before() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Changes));
+        let compared = show(&mut app, HEIGHT).px;
+        app.set_report(Some(sample::sessions().remove(0)), &[]);
+        assert!(app.past.rows.is_empty() && show(&mut app, HEIGHT).px != compared);
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Report);
+        app.set_report(None, &[]);
+        assert_eq!(app.past, Default::default());
+        // The longest list and a reason still fit without scrolling.
+        let mut s = sample::sessions().remove(0);
+        (s.average, s.facts.upscaler) = (80, "XeSS".into());
+        app.set_report(Some(s), &sample::sessions()[..1]);
+        app.act(Act::Go(Screen::Changes));
+        show(&mut app, HEIGHT);
+        assert!(app.past.rows.len() == 9 && app.past.fix.is_some());
+        assert!(124.0 + 9.0 * 34.0 + 80.0 + TOP <= HEIGHT, "the tip is cut off");
+    }
+
+    #[test]
+    fn errors_are_shown_or_said_to_be_missing() {
+        let mut app = start();
+        click(&mut app, Act::Go(Screen::Errors));
+        let mut pictures = vec![show(&mut app, HEIGHT).px];
+        for errors in [Some(vec![]), None] {
+            app.report.as_mut().unwrap().errors = errors;
+            pictures.push(show(&mut app, HEIGHT).px);
+        }
+        assert!(pictures[0] != pictures[1] && pictures[1] != pictures[2] && pictures[0] != pictures[2]);
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Report);
+        // The longest list ends above the note at the bottom.
+        assert!(TOP + 16.0 + 40.0 + 6.0 * 74.0 < HEIGHT - 14.0 - 24.0);
+    }
+
+    #[test]
+    fn the_lines_of_a_report_have_room() {
+        // The longest answers there are.
+        let mut app = start();
+        for what in ["Faster than usual, but it stuttered more", "Faster than usual, but less smooth", "Nothing to compare with yet"] {
+            app.past.headline = what;
+            show(&mut app, HEIGHT);
+            let left = LEFT + font::width(Face::Text, S, "Changes") + 10.0;
+            assert!(RIGHT - 18.0 - font::width(Face::Text, S, what) > left, "{what}");
+        }
+        for exported in [None, Some(true), Some(false)] {
+            app.exported = exported;
+            show(&mut app, HEIGHT);
+            let r = |act| app.frame.hits.iter().find(|h| h.act == act).unwrap().r;
+            assert!(r(Act::Export).y > r(Act::Go(Screen::Details)).bottom());
+        }
+    }
+
+    #[test]
+    fn a_game_can_be_searched_and_predicted() {
+        let mut app = start();
+        app.set_entries(sample::entries());
+        click(&mut app, Act::Go(Screen::Sessions));
+        click(&mut app, Act::Go(Screen::Expected));
+        assert_eq!(app.matches().len(), app.groups().len(), "every game is listed at first");
+        "LONG  name".chars().for_each(|c| app.type_char(c));
+        assert_eq!(app.search, "LONG  name");
+        let [g] = app.matches()[..] else { panic!("{:?}", app.matches()) };
+        assert_eq!(app.groups()[g].0, "A Game With A Rather Long Name");
+        let newest = app.groups()[g].1[0];
+        // Enter asks Steam first, and then opens the first of all that was found.
+        app.key(Key::Enter);
+        assert_eq!((app.wants.expect, &app.steam), (None, &Steam::Asking));
+        let (number, _) = app.wants.steam.take().unwrap();
+        app.steam_said(number, Answer::Search(Steam::Found(vec![])));
+        app.key(Key::Enter);
+        assert_eq!((app.wants.expect, app.search.as_str()), (Some(newest), "A Game With A Rather Long Name"));
+        // The window answers with a prediction. Typing on goes back to the list.
+        app.expected = Some(crate::expect::predict("A", &sample::sessions()));
+        let answer = show(&mut app, HEIGHT).px;
+        app.key(Key::Backspace);
+        assert!(app.expected.is_none() && show(&mut app, HEIGHT).px != answer);
+        app.expected = Some(crate::expect::predict("A", &[]));
+        app.key(Key::Escape);
+        assert_eq!((app.screen, &app.expected), (Screen::Expected, &None));
+        for c in "zzz".chars() {
+            app.type_char(c);
+        }
+        app.wants.expect = None;
+        assert!(app.matches().is_empty());
+        app.key(Key::Enter);
+        assert_eq!(app.wants.expect, None);
+        (0..99).for_each(|_| app.type_char('a'));
+        assert_eq!(app.search.chars().count(), SEARCH_MAX);
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Sessions);
+        // A click on a game does the same as Enter.
+        app.search.clear();
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Go(Screen::Expected));
+        click(&mut app, Act::Expect(1));
+        assert_eq!(app.wants.expect, Some(app.groups()[1].1[0]));
+    }
+
+    #[test]
+    fn every_game_on_steam_can_be_searched() {
+        let title = |id, name: &str| Title { id, name: name.into() };
+        let mut app = start();
+        app.set_entries(sample::entries());
+        click(&mut app, Act::Go(Screen::Sessions));
+        click(&mut app, Act::Go(Screen::Expected));
+        app.key(Key::Enter);
+        assert_eq!(app.wants.steam, None, "nothing was typed");
+        "sample".chars().for_each(|c| app.type_char(c));
+        assert_eq!(app.wants.steam, None, "typing alone sends nothing");
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Online);
+        let (old, what) = app.wants.steam.take().unwrap();
+        assert_eq!(what, Ask::Search("sample".into()));
+        show(&mut app, HEIGHT);
+        // An answer to an older question does nothing.
+        app.type_char('x');
+        let found = Answer::Search(Steam::Found(vec![title(1, "SAMPLE GAME"), title(2, "Sample Two")]));
+        app.steam_said(old, found.clone());
+        assert_eq!(app.steam, Steam::Unasked);
+        app.key(Key::Backspace);
+        app.key(Key::Enter);
+        let (number, _) = app.wants.steam.take().unwrap();
+        app.steam_said(number, found);
+        assert_eq!(app.online().len(), 2);
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Guess(1));
+        let (number, what) = app.wants.steam.take().unwrap();
+        assert_eq!(what, Ask::Specs(title(2, "Sample Two")));
+        let waiting = show(&mut app, HEIGHT).px;
+        app.steam_said(number, Answer::Specs(crate::steam::tests::sample()));
+        app.key(Key::Enter);
+        assert!(app.expected.as_ref().unwrap().guess && show(&mut app, HEIGHT).px != waiting);
+        // Back goes to what was found, and not to the reports.
+        app.key(Key::Escape);
+        assert!(app.expected.is_none() && app.screen == Screen::Expected && app.online().len() == 2);
+        app.steam_said(number, Answer::Specs(Default::default()));
+        assert!(app.expected.is_none());
+        app.steam = Steam::Failed;
+        show(&mut app, HEIGHT);
+        click(&mut app, Act::Online);
+        assert_eq!(app.steam, Steam::Asking);
+    }
+
     #[test]
     fn report_controls_work() {
         let mut app = start();
+        // A click on a spike opens the page that explains it, and Back shows the whole report again.
+        click(&mut app, Act::Mark(3));
+        assert_eq!((app.screen, app.picked), (Screen::Stutters, 3));
+        app.key(Key::Escape);
+        assert_eq!(app.screen, Screen::Report);
+        show(&mut app, HEIGHT);
+        for to in [Screen::Suggestions, Screen::Changes, Screen::Errors, Screen::Details, Screen::Stutters] {
+            click(&mut app, Act::Go(to));
+            assert_eq!(app.screen, to);
+            click(&mut app, Act::Go(Screen::Report));
+        }
+        click(&mut app, Act::Go(Screen::Stutters));
         click(&mut app, Act::Why(Cause::VideoMemory));
         assert_eq!((app.why, app.picked), (Some(Cause::VideoMemory), 4));
         click(&mut app, Act::Mark(2));
         assert_eq!((app.why, app.picked), (None, 2));
+        click(&mut app, Act::Why(Cause::VideoMemory));
+        click(&mut app, Act::Go(Screen::Report));
+        assert_eq!(app.why, None);
         click(&mut app, Act::Go(Screen::Sessions));
         click(&mut app, Act::Session(2));
         assert_eq!((app.session, app.screen, app.wants.load), (2, Screen::Report, Some(2)));
-        app.set_report(sample::sessions().pop());
+        app.set_report(sample::sessions().pop(), &[]);
         show(&mut app, HEIGHT);
         assert!(app.picked < app.report.as_ref().unwrap().stutters.len());
         click(&mut app, Act::Go(Screen::Details));
@@ -1568,7 +2061,7 @@ mod tests {
 
     #[test]
     fn everything_is_reachable_by_keyboard() {
-        for screen in [Screen::Live, Screen::Report, Screen::Sessions, Screen::Overlay, Screen::Readings, Screen::Text, Screen::Colours, Screen::Layout, Screen::Settings] {
+        for screen in [Screen::Live, Screen::Report, Screen::Stutters, Screen::Details, Screen::Suggestions, Screen::Changes, Screen::Errors, Screen::Expected, Screen::Sessions, Screen::Overlay, Screen::Readings, Screen::Text, Screen::Colours, Screen::Layout, Screen::Settings] {
             let mut app = start();
             app.act(Act::Go(screen));
             show(&mut app, HEIGHT);
@@ -1741,7 +2234,81 @@ mod tests {
                 a.act(Act::Go(Whole));
             })),
             ("report", Box::new(|_| {})),
+            ("report-long", Box::new(|a| {
+                let mut s = sample::sessions().remove(0);
+                (s.average, s.boost) = (1288, ["DLSS upscaling", "XeSS 4x frame gen"].map(String::from));
+                a.set_report(Some(s), &[]);
+            })),
+            ("stutters", Box::new(|a| a.act(Act::Go(Stutters)))),
+            ("stutters-none", Box::new(|a| {
+                let mut s = sample::sessions().remove(0);
+                s.stutters.clear();
+                a.set_report(Some(s), &[]);
+                a.act(Act::Go(Stutters));
+            })),
             ("details", Box::new(|a| a.act(Act::Go(Details)))),
+            ("changes", Box::new(|a| a.act(Act::Go(Changes)))),
+            ("changes-worse", Box::new(|a| {
+                let mut s = sample::sessions().remove(0);
+                (s.average, s.low, s.facts.maker, s.facts.times) = (84, 58, "Off".into(), 1.0);
+                a.set_report(Some(s), &sample::sessions()[..1]);
+                a.act(Act::Go(Changes));
+            })),
+            ("changes-first", Box::new(|a| {
+                a.set_report(Some(sample::sessions().remove(0)), &[]);
+                a.act(Act::Go(Changes));
+            })),
+            ("errors", Box::new(|a| a.act(Act::Go(Errors)))),
+            ("errors-none", Box::new(|a| {
+                a.report.as_mut().unwrap().errors = Some(vec![]);
+                a.act(Act::Go(Errors));
+            })),
+            ("expected", Box::new(|a| {
+                a.act(Act::Go(Expected));
+                let more = || {
+                    let mut s = sample::sessions();
+                    (s[1].facts.maker, s[2].facts.maker) = ("Off".into(), "FSR 3x".into());
+                    (s[1].average, s[2].average, s[2].facts.times) = (101, 176, 3.0);
+                    s
+                };
+                a.act(Act::Expect(0));
+                a.expected = Some(crate::expect::predict("Sample Game", &more()));
+            })),
+            ("expected-search", Box::new(|a| {
+                a.set_entries(sample::entries());
+                a.act(Act::Go(Expected));
+                "game s".chars().for_each(|c| a.type_char(c));
+            })),
+            ("expected-none", Box::new(|a| {
+                a.act(Act::Go(Expected));
+                "portal".chars().for_each(|c| a.type_char(c));
+            })),
+            ("expected-steam", Box::new(|a| {
+                a.set_entries(sample::entries());
+                a.act(Act::Go(Expected));
+                "game".chars().for_each(|c| a.type_char(c));
+                let names = ["Game Dev Tycoon", "A Game of Thrones: The Board Game Digital Edition", "Game Corp DX"];
+                a.steam = Steam::Found(names.iter().enumerate().map(|(id, n)| Title { id, name: n.to_string() }).collect());
+            })),
+            ("expected-guess", Box::new(|a| {
+                a.act(Act::Go(Expected));
+                "Hogwarts Legacy".chars().for_each(|c| a.type_char(c));
+                a.expected = Some(crate::steam::tests::sample());
+            })),
+            ("live-waiting", Box::new(|a| {
+                a.live = Default::default();
+                a.act(Act::Go(Live));
+            })),
+            ("suggestions", Box::new(|a| a.act(Act::Go(Suggestions)))),
+            ("suggestions-faster", Box::new(|a| {
+                a.act(Act::Go(Suggestions));
+                a.act(Act::Goal(0));
+            })),
+            ("suggestions-none", Box::new(|a| {
+                a.act(Act::Go(Suggestions));
+                a.act(Act::Goal(1));
+                a.report.as_mut().unwrap().facts.vram = 85.0;
+            })),
             ("overlay", Box::new(|a| a.act(Act::Go(Overlay)))),
             ("overlay-advanced", Box::new(|a| {
                 a.act(Act::Go(Overlay));
@@ -1785,7 +2352,7 @@ mod tests {
             ("light", Box::new(|a| {
                 a.opts.theme = 1;
                 a.outline = true;
-                a.focus = Some(Act::Why(Cause::Cpu));
+                a.focus = Some(Act::Go(Changes));
             })),
         ];
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shots");

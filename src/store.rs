@@ -1,6 +1,7 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
 //! Settings as a small text file. Anything damaged falls back to its default.
+use crate::advice::GOALS;
 use crate::app::{NAME_MAX, Options, SENSITIVITY, Shortcut};
 use crate::font;
 use crate::model::*;
@@ -13,8 +14,8 @@ pub fn to_text(o: &Options) -> String {
     let n = u8::from;
     let _ = write!(
         s,
-        "\nplain=1\nshow={}\nauto={}\ntray={}\nsensitivity={}\nkeep={}\ntheme={}\ncurrent={}\nheight={}\nkeys=",
-        n(o.show), n(o.auto), n(o.tray), o.sensitivity, o.keep, o.theme, o.current, o.height
+        "\nplain=1\nshow={}\nauto={}\ntray={}\nsensitivity={}\nkeep={}\ntheme={}\ngoal={}\ncurrent={}\nheight={}\nkeys=",
+        n(o.show), n(o.auto), n(o.tray), o.sensitivity, o.keep, o.theme, o.goal, o.current, o.height
     );
     for k in &o.keys {
         let _ = write!(s, "{} {} ", k.mods, k.key);
@@ -118,6 +119,7 @@ pub fn from_text(text: &str) -> Options {
             "sensitivity" => o.sensitivity = choice(SENSITIVITY.len(), o.sensitivity),
             "keep" => o.keep = choice(3, o.keep),
             "theme" => o.theme = choice(3, o.theme),
+            "goal" => o.goal = choice(GOALS.len(), o.goal),
             "current" => o.current = number.unwrap_or(1),
             "height" => o.height = number.unwrap_or(660).clamp(300, 4000) as u16,
             "ignored" if o.ignored.len() < 200 && !value.is_empty() => o.ignored.push(value.into()),
@@ -206,7 +208,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let mut o = Options { show: false, tray: false, theme: 2, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
+        let mut o = Options { show: false, tray: false, theme: 2, goal: 1, at: Some((-1200, 40)), height: 900, current: 4, ..Default::default() };
         o.keys[1] = Shortcut { mods: 3, key: 0x71 };
         (o.ignored, o.allowed) = (vec!["my = app.exe".into(), "b.exe".into()], vec!["game.exe".into()]);
         o.hooked = vec!["old game.exe".into(), "other=1.exe".into()];
@@ -227,7 +229,7 @@ mod tests {
         let old: String = new.lines().filter(|l| !l.starts_with("style=") && !l.starts_with("readings=")).map(|l| format!("{l}\n")).collect();
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
-        let old = new.replace("\ntray=1", "");
+        let old = new.replace("\ntray=1", "").replace("\ngoal=2", "");
         assert!(old.len() < new.len());
         assert_eq!(from_text(&old), Options::default());
         // As 0.2.0 wrote it, with the graph on top and most readings off.

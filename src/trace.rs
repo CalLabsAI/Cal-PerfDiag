@@ -65,6 +65,8 @@ pub enum What {
     Start(u32),
     /// The game hands over its own frame with this number.
     Show(u32),
+    /// The game gives one of its own frames to NVIDIA's frame generation. Only said while that is on.
+    Feed,
     /// A frame of this type is shown. Types from 50 on were generated.
     Made(u8),
 }
@@ -152,6 +154,8 @@ fn decode(provider: &GUID, id: u16, pid: u32, at: i64, data: &[u8]) -> Option<Pr
 /// Picks out what is said about frames. The layouts are public: NVIDIA's `pclstats.h` and the
 /// event list of Intel's PresentMon.
 fn decode_mark(provider: &GUID, id: u16, pid: u32, data: &[u8]) -> Option<Mark> {
+    #[cfg(feature = "boost-log")]
+    said::note(same(provider, &REFLEX), same(provider, &TYPES), id, pid, data);
     let number = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
     let what = if same(provider, &REFLEX) {
         // The marker and the 64 bits of the frame's number. Other events here are shorter.
@@ -159,6 +163,7 @@ fn decode_mark(provider: &GUID, id: u16, pid: u32, data: &[u8]) -> Option<Mark> 
         match number(0)? {
             0 => What::Start(number(4)?),
             4 => What::Show(number(4)?),
+            9 => What::Feed,
             _ => return None,
         }
     } else if same(provider, &TYPES) {
@@ -167,6 +172,29 @@ fn decode_mark(provider: &GUID, id: u16, pid: u32, data: &[u8]) -> Option<Mark> 
         return None;
     };
     Some(Mark { pid, what })
+}
+
+/// Everything that was announced, by program, source and kind, also what the app does not use.
+#[cfg(feature = "boost-log")]
+pub mod said {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    static ALL: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+
+    pub fn note(reflex: bool, types: bool, id: u16, pid: u32, data: &[u8]) {
+        let first = data.get(..4).map_or(0, |d| u32::from_le_bytes(d.try_into().unwrap()));
+        let what = match (reflex, types) {
+            (true, _) if data.len() >= 12 => format!("{pid}:marker{first}"),
+            (true, _) => format!("{pid}:reflex-{}bytes", data.len()),
+            (_, true) => format!("{pid}:type-event{id}-{:?}", data.get(match id { 1 => 4, _ => 16 })),
+            _ => return,
+        };
+        *ALL.lock().unwrap().entry(what).or_default() += 1;
+    }
+
+    pub fn take() -> BTreeMap<String, u32> {
+        std::mem::take(&mut ALL.lock().unwrap())
+    }
 }
 
 fn same(a: &GUID, b: &GUID) -> bool {
@@ -334,6 +362,7 @@ mod tests {
         let said = |what| Some(Mark { pid: 7, what });
         assert_eq!(decode_mark(&REFLEX, 0, 7, &mark(0)), said(What::Start(77)));
         assert_eq!(decode_mark(&REFLEX, 0, 7, &[mark(4), vec![1, 0, 0, 0]].concat()), said(What::Show(77)), "newer games add a value");
+        assert_eq!(decode_mark(&REFLEX, 0, 7, &mark(9)), said(What::Feed));
         assert_eq!(decode_mark(&REFLEX, 0, 7, &mark(11)), None, "the frame that was generated from it");
         assert_eq!(decode_mark(&REFLEX, 0, 7, &[0; 4]), None, "a short event is something else");
         let shown = [&5u32.to_le_bytes()[..], &[101]].concat();

@@ -223,6 +223,16 @@ impl Cause {
     }
 }
 
+/// An error that a game wrote to its own log.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LogError {
+    /// The name of the log, without its folder.
+    pub file: String,
+    pub line: String,
+    /// How often it was there.
+    pub times: u32,
+}
+
 pub struct Stutter {
     /// Position in the session's samples.
     pub at: usize,
@@ -232,14 +242,42 @@ pub struct Stutter {
     /// What lined up with it, and something to try.
     pub note: String,
     pub tip: String,
+    /// The program that got busy, if that is the cause.
+    pub app: String,
+}
+
+/// What suggestions are made from: how the game ran while nothing went wrong.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    /// Percentages. Not a number when this PC does not say. Video memory is close to its highest.
+    pub gpu: f32,
+    pub gpu_temp: f32,
+    pub gpu_ghz: f32,
+    pub cpu_ghz: f32,
+    /// A percentage, as video memory is.
+    pub ram: f32,
+    /// The busiest core of the CPU. Few games keep more than one or two full.
+    pub core: f32,
+    pub vram: f32,
+    /// Gigabytes.
+    pub vram_size: f32,
+    /// Nine of ten frames came at least this fast, in frames a second.
+    pub held: u32,
+    /// Nearly every frame took as long as the others, as with a limit or V-Sync.
+    pub steady: bool,
+    /// As in a recording: a name, such as "DLSS", or "Off". Empty when it is not known.
+    pub upscaler: String,
+    pub maker: String,
+    /// Shown frames for each one that the game drew.
+    pub times: f32,
 }
 
 /// One finished game. Every list has `SAMPLES` evenly spaced points.
 pub struct Session {
     pub title: String,
     pub seconds: u32,
-    /// The upscaler and frame generation it mostly ran with, in words. Empty if none was found.
-    pub boost: String,
+    /// The upscaler and the frame generation it mostly ran with, in words. Empty if none was found.
+    pub boost: [String; 2],
     /// Seconds of loading that the figures and the stutters leave out.
     pub loading: u32,
     pub average: u32,
@@ -251,6 +289,9 @@ pub struct Session {
     pub stutters: Vec<Stutter>,
     pub evidence: Vec<[String; 3]>,
     pub apps: Vec<[String; 4]>,
+    pub facts: Facts,
+    /// What the game's own logs say. `None` when nobody looked.
+    pub errors: Option<Vec<LogError>>,
 }
 
 pub const SAMPLES: usize = 600;
@@ -393,7 +434,7 @@ pub mod sample {
                     _ => ("Nothing measured changed.", "Record again to see if it repeats."),
                 };
                 let second = (at as f32 / (SAMPLES - 1) as f32 * [2520.0, 1980.0, 3300.0][n]).round() as u32;
-                Stutter { at, second, cause, ms, note: note.into(), tip: tip.into() }
+                Stutter { at, second, cause, ms, note: note.into(), tip: tip.into(), app: if cause == Background { "SearchIndexer.exe".into() } else { String::new() } }
             }).collect();
         for s in &stutters {
             frame_ms[s.at] = s.ms as f32;
@@ -414,7 +455,7 @@ pub mod sample {
         Session {
             title: title.into(),
             seconds: [2520, 1980, 3300][n],
-            boost: ["DLSS upscaling, DLSS 2x frame gen", "", "FSR upscaling"][n].into(),
+            boost: [["DLSS upscaling", "DLSS 2x frame gen"], ["", ""], ["FSR upscaling", ""]][n].map(text),
             loading: [72, 0, 0][n],
             average: [144, 138, 117][n],
             low: [97, 101, 84][n],
@@ -431,6 +472,29 @@ pub mod sample {
                 ["SearchIndexer.exe", "1%", "34%", "310 MB"].map(text),
                 ["Browser", "3%", "9%", "2.4 GB"].map(text),
             ],
+            facts: Facts {
+                gpu: [96.0, 71.0, 62.0][n],
+                gpu_temp: [71.0, 64.0, 66.0][n],
+                gpu_ghz: 2.7,
+                cpu_ghz: 4.6,
+                ram: [60.0, 57.0, 52.0][n],
+                core: [71.0, 92.0, 48.0][n],
+                vram: [95.0, 82.0, 64.0][n],
+                vram_size: 12.0,
+                held: [112, 121, 116][n],
+                steady: n == 2,
+                upscaler: ["DLSS", "", "FSR"][n].into(),
+                maker: ["DLSS 2x", "", "Off"][n].into(),
+                times: [2.0, 1.0, 1.0][n],
+            },
+            errors: [
+                Some(vec![
+                    LogError { file: "SampleGame.log".into(), line: "LogStreaming: Error: Couldn't find file for package /Game/Maps/Harbour requested by async loading code.".into(), times: 12 },
+                    LogError { file: "SampleGame.log".into(), line: "LogAudio: Error: No sound device".into(), times: 1 },
+                ]),
+                Some(vec![]),
+                None,
+            ][n].clone(),
         }
     }
 

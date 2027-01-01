@@ -3,6 +3,7 @@
 //! Recorded games on disk. Each file is a header and then small blocks that are only ever
 //! added, so a crash or power cut loses the last few seconds and nothing else.
 use crate::loading;
+use crate::model::LogError;
 use crate::sensors::{Reading, Usage};
 use std::{
     fs, io,
@@ -55,6 +56,15 @@ pub struct Recording {
     /// The upscaler and the frame generation it mostly ran with, such as "DLSS" and "DLSS 2x".
     /// Empty when none was found, and in recordings from before 0.3.0.
     pub boost: [String; 2],
+    /// The most frames that frame generation made of one at any time, which is 0 when none was seen
+    /// and in recordings from before 0.5.5.
+    pub burst: u8,
+    /// Which frames took as long as the game always needs, whatever their own length says. Comes
+    /// from the frames. Empty without frame generation.
+    pub usual: Vec<bool>,
+    /// The errors in the game's own logs. `None` in recordings from before 0.5.5 and in those that
+    /// were cut short, where nobody looked.
+    pub errors: Option<Vec<LogError>>,
 }
 
 /// Turns figures into bytes. Kept apart from the file so it can be tested alone.
@@ -138,6 +148,24 @@ impl Encoder {
         self.out.push(b'U');
         text(&mut self.out, upscaler);
         text(&mut self.out, maker);
+    }
+
+    /// Notes the most frames that were made of one. The newest kind of block, so it is the last one.
+    pub fn burst(&mut self, most: u8) {
+        self.close_frames();
+        self.out.extend([b'G', most]);
+    }
+
+    /// Notes what the game's logs say. This is newer than the upscaler, so it comes after it.
+    pub fn errors(&mut self, all: &[LogError]) {
+        self.close_frames();
+        self.out.push(b'E');
+        number(&mut self.out, all.len() as u32);
+        for e in all {
+            text(&mut self.out, &e.file);
+            text(&mut self.out, &e.line);
+            number(&mut self.out, e.times);
+        }
     }
 }
 
@@ -236,6 +264,19 @@ impl Reader<'_> {
                 r.loading = Some(list);
             }
             b'U' => r.boost = [self.text()?, self.text()?],
+            b'G' => r.burst = self.byte()?,
+            b'E' => {
+                let mut list = vec![];
+                for _ in 0..self.number()? {
+                    let (file, line, times) = (self.text()?, self.text()?, self.number()?);
+                    // The text is from a file, and only so much of it fits on the screen.
+                    let clean = |s: String| s.chars().filter(|&c| crate::font::has(c)).collect::<String>();
+                    if list.len() < 6 {
+                        list.push(LogError { file: clean(file), line: clean(line), times });
+                    }
+                }
+                r.errors = Some(list);
+            }
             _ => return None,
         }
         Some(())
@@ -247,6 +288,8 @@ pub fn decode(bytes: &[u8]) -> Option<Recording> {
     let mut r = Reader(bytes);
     let mut rec = r.header()?;
     while r.block(&mut rec).is_some() {}
+    let most = crate::pace::number(&rec.boost[1]).max(rec.burst.min(9).into());
+    rec.usual = crate::pace::even(&mut rec.frames, most);
     Some(rec)
 }
 
@@ -456,6 +499,42 @@ pub mod tests {
     }
 
     #[test]
+    fn errors_are_noted_last() {
+        let mut e = full();
+        e.boost("DLSS", "Off");
+        let known = e.out.len();
+        let all = [LogError { file: "a.log".into(), line: "Error: é".into(), times: 300 }];
+        e.errors(&all);
+        assert_eq!(decode(&e.out).unwrap().errors.as_deref(), Some(&all[..]));
+        // What 0.3.0 reads: everything in front of the block it does not know.
+        assert_eq!(e.out[known], b'E');
+        let old = decode(&e.out[..known]).unwrap();
+        assert_eq!((old.boost[0].as_str(), old.errors), ("DLSS", None));
+        let mut none = full();
+        none.errors(&[]);
+        assert_eq!(decode(&none.out).unwrap().errors, Some(vec![]), "finding none is not the same as not looking");
+    }
+
+    #[test]
+    fn bursts_are_evened_out_when_a_recording_is_read() {
+        let make = |boost: &str, most: u8| {
+            let mut e = Encoder::new("A", 1);
+            (0..400).for_each(|i| e.frame(if i % 4 == 0 { 15_000 } else { 1000 }));
+            e.boost("DLSS", boost);
+            e.errors(&[]);
+            e.burst(most);
+            decode(&e.out).unwrap()
+        };
+        let whole = make("Off", 0);
+        assert_eq!((whole.frames[40], whole.usual.len()), (15_000, 0));
+        // It mostly ran without, or is from 0.3.0, which only noted the name.
+        for r in [make("Off", 4), make("DLSS 4x", 0)] {
+            assert!(r.frames[40..].iter().all(|f| (4000..7000).contains(f)) && r.usual.len() == 400);
+            assert_eq!(r.frames.iter().sum::<u32>(), whole.frames.iter().sum());
+        }
+    }
+
+    #[test]
     fn a_recording_survives_a_round_trip() {
         let r = decode(&full().out).unwrap();
         assert_eq!((r.game.as_str(), r.start, r.frames.len()), ("Sample Gamé", 1_766_800_000, 1001));
@@ -470,6 +549,8 @@ pub mod tests {
         let mut good = full();
         good.loading(&[(0.5, 2.0), (3.0, 4.0)]);
         good.boost("DLSS", "FSR 2x");
+        good.errors(&[LogError { file: "a.log".into(), line: "Error: a".into(), times: 2 }]);
+        good.burst(4);
         let good = good.out;
         for cut in 0..good.len() {
             let _ = decode(&good[..cut]);

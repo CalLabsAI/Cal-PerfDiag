@@ -8,6 +8,7 @@ You need Rust on Windows. Build files go in `%LOCALAPPDATA%\cal-build`.
 | `.\build.ps1 streamdeck` | Builds `dist\Cal-PerfDiag.streamDeckPlugin` |
 | `.\build.ps1 setup` | Builds the app and the plugin, and then `dist\Cal-PerfDiag-Setup.exe` with both in it |
 | `.\build.ps1 setup trial` | Builds an installer that shows everything, but only changes `%TEMP%\Cal-PerfDiag-trial` and one key of the current user |
+| `.\build.ps1 build --release --features boost-log` | Builds a test version that also writes what it saw of upscaling and frame generation to `Cal-PerfDiag-data\boost-log.txt` |
 | `.\build.ps1 test --workspace` | Runs the tests of the app, the installer, the plugin and the DLL |
 | `.\build.ps1 test --package perfdiag-setup speed -- --ignored --nocapture` | Prints how long one picture of the installer's animation takes |
 | `.\build.ps1 test --workspace readme -- --ignored` | Draws the pictures in the README again. Do this after a change to the look or the version, and check the version and figures in the README text too. |

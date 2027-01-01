@@ -1,17 +1,32 @@
 // Copyright (c) 2026 CalLabsAI. Free to copy with this credit. No warranty.
 // SPDX-License-Identifier: MIT
 //! State and behaviour. Nothing here knows about Windows or pixels.
+use crate::advice::STABILITY;
+use crate::expect::Expected;
+use crate::history::{self, Past};
 use crate::model::{Live, *};
 use crate::inject::Inside;
 use crate::paint::Rect;
+use crate::steam::{Answer, Ask, Steam, Title};
 use crate::update::Update;
 use crate::{font, fonts, store};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Screen {
     Live,
+    /// The result of a game, and a menu of everything there is to know about it.
     Report,
+    /// Every stutter, with what was behind it.
+    Stutters,
     Details,
+    /// Settings to try.
+    Suggestions,
+    /// What changed since earlier games of the same title.
+    Changes,
+    /// Errors from the game's own logs.
+    Errors,
+    /// How a game will probably run, with a search for it.
+    Expected,
     /// The list of past reports.
     Sessions,
     Overlay,
@@ -33,7 +48,7 @@ impl Screen {
     /// The tab this screen belongs to.
     pub fn tab(self) -> Screen {
         match self {
-            Details | Sessions => Report,
+            Stutters | Details | Suggestions | Changes | Errors | Expected | Sessions => Report,
             Ignored => Settings,
             Whole => Overlay,
             s if s.editing() => Overlay,
@@ -108,6 +123,16 @@ pub enum Act {
     /// Opens a report, by its place in the list.
     Session(u16),
     Export,
+    /// Chooses what matters most, by its place in `advice::GOALS`.
+    Goal(u8),
+    /// The field to search for a game in.
+    Search,
+    /// Asks how a game will run, by its place in `App::groups`.
+    Expect(u16),
+    /// Search all games on Steam.
+    Online,
+    /// Guess how one of the games that Steam found will run.
+    Guess(u16),
     /// Starts again with admin rights.
     Allow,
     NotGame,
@@ -206,6 +231,8 @@ pub struct Options {
     pub sensitivity: u8,
     pub keep: u8,
     pub theme: u8,
+    /// What suggestions are made for, by its place in `advice::GOALS`.
+    pub goal: u8,
     pub keys: [Shortcut; 3],
     pub presets: Vec<Preset>,
     pub current: usize,
@@ -229,6 +256,7 @@ impl Default for Options {
             sensitivity: 1,
             keep: 1,
             theme: 0,
+            goal: STABILITY,
             keys: (*b"OPM").map(|key| Shortcut { mods: 6, key }),
             presets: presets(),
             current: 1,
@@ -246,6 +274,7 @@ pub const HEIGHT: f32 = 660.0;
 pub const LIST_ROW: f32 = 30.0;
 pub const PRESET_ROW: f32 = 34.0;
 pub const NAME_MAX: usize = 20;
+pub const SEARCH_MAX: usize = 40;
 /// Reports shown for a game until the rest are asked for.
 const FEW: usize = 5;
 
@@ -259,6 +288,10 @@ pub struct Wants {
     pub keys: bool,
     /// A session to read and analyse, by its place in the list.
     pub load: Option<usize>,
+    /// A game to predict, by the place of its newest session.
+    pub expect: Option<usize>,
+    /// Something to ask Steam, with the number that its answer has to bring back.
+    pub steam: Option<(u32, Ask)>,
     pub export: bool,
     pub elevate: bool,
     /// Ask GitHub for the newest version.
@@ -305,6 +338,8 @@ pub struct App {
     pub demo: Live,
     /// Whether the last export worked.
     pub exported: Option<bool>,
+    /// The open report against earlier ones of the same game.
+    pub past: Past,
     pub picked: usize,
     pub why: Option<Cause>,
     pub menu: Option<Menu>,
@@ -323,6 +358,12 @@ pub struct App {
     /// Hue, strength and brightness while the colour mixer is open.
     pub mix: [u16; 3],
     pub caret: usize,
+    /// What is typed into the search for a game.
+    pub search: String,
+    pub expected: Option<Expected>,
+    pub steam: Steam,
+    /// Counts what was asked. Answers to anything older are of no use any more.
+    asked: u32,
     /// Unlocked for dragging over a game.
     pub unlocked: bool,
     /// How it stands with the overlay inside the game.
@@ -344,6 +385,7 @@ impl App {
             open: None,
             all: false,
             report: None,
+            past: Past::default(),
             fonts: vec![],
             live: Default::default(),
             demo: sample::live(),
@@ -363,6 +405,10 @@ impl App {
             cannot_save: false,
             mix: [0; 3],
             caret: 0,
+            search: String::new(),
+            expected: None,
+            steam: Steam::default(),
+            asked: 0,
             unlocked: false,
             inside: Inside::default(),
             update: Update::default(),
@@ -379,13 +425,15 @@ impl App {
         let mut sessions = sample::sessions();
         let entry = |s: &Session| s.title.split_once(", ").map(|(game, when)| Entry { game: game.into(), when: when.into() });
         app.set_entries(sessions.iter().filter_map(entry).collect());
-        app.set_report(Some(sessions.remove(0)));
+        app.set_report(Some(sessions.remove(0)), &sessions[..1]);
         app.live = sample::live();
         app.screen = Report;
         app
     }
 
-    pub fn set_report(&mut self, report: Option<Session>) {
+    /// `before` has earlier games of the same title, the newest first.
+    pub fn set_report(&mut self, report: Option<Session>, before: &[Session]) {
+        self.past = report.as_ref().map(|r| history::compare(r, before)).unwrap_or_default();
         self.picked = report.as_ref().map_or(0, Session::worst);
         self.report = report;
         self.why = None;
@@ -397,6 +445,7 @@ impl App {
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
         (self.session, self.open, self.all) = (0, None, false);
+        self.expected = None;
     }
 
     /// Each game with the places of its reports. The game played last comes first.
@@ -409,6 +458,44 @@ impl App {
             }
         }
         all
+    }
+
+    /// The games that have every typed word in their name, by their place in `groups`.
+    pub fn matches(&self) -> Vec<usize> {
+        let words: Vec<String> = self.search.split_whitespace().map(str::to_lowercase).collect();
+        let fits = |game: &str| words.iter().all(|w| game.to_lowercase().contains(w));
+        self.groups().iter().enumerate().filter(|(_, g)| fits(g.0)).map(|(i, _)| i).collect()
+    }
+
+    /// The games that Steam found. Recorded ones stay in, because their recordings can be too short.
+    pub fn online(&self) -> &[Title] {
+        if let Steam::Found(all) = &self.steam { all } else { &[] }
+    }
+
+    /// An answer that is still on its way is not wanted any more.
+    fn forget(&mut self) {
+        self.asked += 1;
+        self.wants.steam = None;
+        if self.steam == Steam::Asking {
+            self.steam = Steam::Unasked;
+        }
+    }
+
+    fn ask(&mut self, what: Ask) {
+        self.forget();
+        self.wants.steam = Some((self.asked, what));
+    }
+
+    /// Takes in what Steam said, if it is still the question.
+    pub fn steam_said(&mut self, number: u32, answer: Answer) {
+        if number != self.asked {
+            return;
+        }
+        match answer {
+            Answer::Search(found) => self.steam = found,
+            Answer::Specs(e) => self.expected = Some(e),
+        }
+        self.wants.draw = true;
     }
 
     /// How many of a game's reports to list while it is open.
@@ -546,6 +633,15 @@ impl App {
         self.listening = None;
         self.scroll = 0.0;
         self.list_scroll = 0.0;
+        if to == Report {
+            self.why = None;
+        }
+        if to == Expected {
+            // Typing can start at once.
+            self.forget();
+            (self.expected, self.focus) = (None, Some(Act::Search));
+            self.act(Act::Search);
+        }
         if to == Overlay {
             // Keep the chosen preset in view when the list is long.
             self.list_scroll = ((self.opts.current as f32 - 4.0) * PRESET_ROW).max(0.0);
@@ -625,6 +721,7 @@ impl App {
                 self.wants.record = Some(self.live.recording);
             }
             Act::Export => self.wants.export = true,
+            Act::Goal(i) => self.opts.goal = i,
             Act::Allow => self.wants.elevate = true,
             Act::NotGame => {
                 if !self.live.exe.is_empty() && !self.opts.ignored.contains(&self.live.exe) {
@@ -666,6 +763,9 @@ impl App {
             Act::Mark(i) => {
                 self.picked = i as usize;
                 self.why = None;
+                if self.screen == Report {
+                    self.go(Stutters);
+                }
             }
             Act::Group(i) => {
                 let i = i as usize;
@@ -761,6 +861,34 @@ impl App {
                 } else {
                     *self.cfg_mut() = built_in(self.opts.current);
                 }
+            }
+            Act::Search => self.caret = self.search.chars().count(),
+            Act::Expect(g) => {
+                let newest = self.groups().get(g as usize).map(|g| (g.0.to_string(), g.1[0]));
+                if let Some((game, i)) = newest {
+                    self.forget();
+                    (self.search, self.wants.expect) = (game, Some(i));
+                    self.focus = Some(Act::Search);
+                    self.act(Act::Search);
+                }
+            }
+            Act::Online => {
+                let text = self.search.trim().to_string();
+                if !text.is_empty() && self.steam != Steam::Asking {
+                    self.ask(Ask::Search(text));
+                    self.steam = Steam::Asking;
+                    self.focus = Some(Act::Search);
+                }
+            }
+            Act::Guess(n) => {
+                let Steam::Found(all) = &self.steam else { return };
+                let Some(title) = all.get(n as usize).cloned() else { return };
+                self.search = title.name.chars().take(SEARCH_MAX).collect();
+                let with = "Asking Steam what it needs.".into();
+                self.expected = Some(Expected { game: title.name.clone(), with, ..Expected::default() });
+                self.ask(Ask::Specs(title));
+                self.focus = Some(Act::Search);
+                self.act(Act::Search);
             }
             Act::Name => self.caret = self.preset().name.chars().count(),
             Act::Flip(id) => self.cfg_mut().on ^= 1 << id,
@@ -914,15 +1042,15 @@ impl App {
         let into = |r: Rect, view: Rect| (r.bottom() - view.bottom()).max(0.0) + (r.y - view.y).min(0.0);
         if matches!(
             act,
-            Act::Grip(_) | Act::Flip(_) | Act::Preset(_) | Act::Unignore(_) | Act::Font(_) | Act::Group(_) | Act::More | Act::Session(_)
+            Act::Grip(_) | Act::Flip(_) | Act::Preset(_) | Act::Unignore(_) | Act::Font(_) | Act::Group(_) | Act::More | Act::Session(_) | Act::Expect(_) | Act::Guess(_) | Act::Online
         ) {
             self.scroll_list(into(hit.r, self.frame.list));
         } else if hit.clip == self.frame.body {
             let room = (self.frame.body_h - self.frame.body.h).max(0.0);
             self.scroll = (self.scroll + into(hit.r.grow(4.0), self.frame.body)).clamp(0.0, room);
         }
-        if act == Act::Name {
-            self.act(Act::Name);
+        if matches!(act, Act::Name | Act::Search) {
+            self.act(act);
         }
     }
 
@@ -943,7 +1071,18 @@ impl App {
     pub fn key(&mut self, key: Key) {
         self.wants.draw = true;
         self.outline = true;
-        if self.focus == Some(Act::Name) && self.edit_name(key) {
+        if self.edit(key) {
+            return;
+        }
+        if (key, self.focus) == (Key::Enter, Some(Act::Search)) {
+            // The first time it searches, and then it opens the first of what was found.
+            let first = self.matches().first().map(|&g| Act::Expect(g as u16));
+            let first = first.or_else(|| self.online().first().map(|_| Act::Guess(0)));
+            match (&self.steam, first) {
+                _ if self.expected.is_some() => {}
+                (Steam::Found(_), Some(act)) => self.act(act),
+                _ => self.act(Act::Online),
+            }
             return;
         }
         let step = match key {
@@ -955,7 +1094,9 @@ impl App {
             (Key::Escape, _) => match self.menu.take() {
                 Some(menu) => self.focus = Some(Act::Open(menu)),
                 None if self.screen.editing() => self.act(Act::Cancel),
-                None if matches!(self.screen, Details | Sessions) => self.go(Report),
+                None if self.screen == Expected && self.expected.is_some() => self.go(Expected),
+                None if self.screen == Expected => self.go(Sessions),
+                None if matches!(self.screen, Stutters | Details | Suggestions | Changes | Errors | Sessions) => self.go(Report),
                 None if self.screen == Ignored => self.go(Settings),
                 None => self.focus = None,
             },
@@ -1022,20 +1163,38 @@ impl App {
     }
 
     /// Returns whether the name field used the key.
-    fn edit_name(&mut self, key: Key) -> bool {
-        let at = self.caret;
-        let name = &mut self.opts.presets[self.opts.current].name;
+    /// The text being typed into, and how long it may get.
+    fn field(&mut self) -> Option<(&mut String, usize)> {
+        match self.focus {
+            Some(Act::Name) if self.own_preset() => Some((&mut self.opts.presets[self.opts.current].name, NAME_MAX)),
+            Some(Act::Search) => Some((&mut self.search, SEARCH_MAX)),
+            _ => None,
+        }
+    }
+
+    /// Other games may fit now, so an older answer goes away.
+    fn searched(&mut self) {
+        if self.focus == Some(Act::Search) {
+            self.forget();
+            (self.expected, self.steam, self.list_scroll) = (None, Steam::Unasked, 0.0);
+        }
+    }
+
+    /// Returns whether the key was for the text field.
+    fn edit(&mut self, key: Key) -> bool {
+        let mut at = self.caret;
+        let Some((name, _)) = self.field() else { return false };
         let len = name.chars().count();
         let byte = |i: usize| name.char_indices().nth(i).map_or(name.len(), |c| c.0);
         match key {
-            Key::Left => self.caret = at.saturating_sub(1),
-            Key::Right => self.caret = (at + 1).min(len),
-            Key::Home => self.caret = 0,
-            Key::End => self.caret = len,
+            Key::Left => at = at.saturating_sub(1),
+            Key::Right => at = (at + 1).min(len),
+            Key::Home => at = 0,
+            Key::End => at = len,
             Key::Backspace if at > 0 => {
                 let i = byte(at - 1);
                 name.remove(i);
-                self.caret = at - 1;
+                at -= 1;
             }
             Key::Delete if at < len => {
                 let i = byte(at);
@@ -1043,6 +1202,10 @@ impl App {
             }
             Key::Backspace | Key::Delete | Key::Space => {}
             _ => return false,
+        }
+        self.caret = at;
+        if matches!(key, Key::Backspace | Key::Delete) {
+            self.searched();
         }
         true
     }
@@ -1056,14 +1219,16 @@ impl App {
             }
             return;
         }
-        if self.focus != Some(Act::Name) || c.is_control() || !font::has(c) || !self.own_preset() {
+        if c.is_control() || !font::has(c) {
             return;
         }
-        let name = &mut self.opts.presets[self.opts.current].name;
-        if name.chars().count() < NAME_MAX {
-            let at = name.char_indices().nth(self.caret).map_or(name.len(), |c| c.0);
+        let caret = self.caret;
+        let Some((name, most)) = self.field() else { return };
+        if name.chars().count() < most {
+            let at = name.char_indices().nth(caret).map_or(name.len(), |c| c.0);
             name.insert(at, c);
             self.caret += 1;
+            self.searched();
             self.wants.draw = true;
         }
     }

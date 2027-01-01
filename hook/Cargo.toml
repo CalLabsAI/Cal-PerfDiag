@@ -1,6 +1,6 @@
 [package]
 name = "perfdiag-hook"
-version = "0.3.0"
+version = "0.5.5"
 license = "MIT"
 edition = "2024"
 description = "Draws the PerfDiag overlay inside a game that has the whole screen to itself"

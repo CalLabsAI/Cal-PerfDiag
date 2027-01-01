@@ -3,7 +3,7 @@
 //! Finds stutters in a recording and what lines up with them. Nothing here touches Windows,
 //! so every rule is tested with made-up games that have a known answer.
 use crate::loading;
-use crate::model::{CAUSES, Cause, SAMPLES, Session, Stutter};
+use crate::model::{CAUSES, Cause, Facts, SAMPLES, Session, Stutter};
 use crate::record::{App, Look, Recording};
 use crate::sensors::Reading;
 
@@ -32,6 +32,11 @@ impl Spotter {
 
     pub fn normal(&self) -> Option<f32> {
         (self.sorted.len() >= 30).then(|| self.sorted[self.sorted.len() / 2])
+    }
+
+    /// Starts again, for a new normal.
+    pub fn forget(&mut self) {
+        (self.next, self.recent, self.sorted) = (0, Vec::with_capacity(WINDOW), Vec::with_capacity(WINDOW));
     }
 
     pub fn slow(&mut self, ms: f32) -> bool {
@@ -70,11 +75,12 @@ fn events(rec: &Recording, loading: &[(f32, f32)], sensitivity: u8) -> Vec<Event
     let mut spotter = Spotter::new(sensitivity);
     let mut found: Vec<Event> = vec![];
     let mut at = 0f64;
-    for &f in &rec.frames {
+    for (i, &f) in rec.frames.iter().enumerate() {
         let ms = f as f32 / 1000.0;
         let from = at as f32;
         at += f64::from(f) / 1e6;
-        if !loading::touches(loading, from, at as f32) && spotter.slow(ms) {
+        let usual = rec.usual.get(i).is_some_and(|&u| u);
+        if !loading::touches(loading, from, at as f32) && spotter.slow(ms) && !usual {
             match found.last_mut().filter(|e| from - e.to <= JOIN) {
                 Some(e) => (e.to, e.ms) = (at as f32, e.ms.max(ms)),
                 None => found.push(Event { from, to: at as f32, ms }),
@@ -130,6 +136,7 @@ struct Sign {
     cause: Cause,
     note: String,
     tip: String,
+    app: String,
     /// For the table of evidence.
     proof: String,
 }
@@ -166,7 +173,7 @@ impl Moment<'_> {
     /// Whether one cause's evidence is present. A figure that is missing (`NAN`) never counts.
     fn sign(&self, cause: Cause, usual: &Usual, names: &[String]) -> Option<Sign> {
         let u = &usual.r;
-        let sign = |note: String, tip: &str, proof: String| Some(Sign { cause, note, tip: tip.into(), proof });
+        let sign = |note: String, tip: &str, proof: String| Some(Sign { cause, note, tip: tip.into(), app: String::new(), proof });
         match cause {
             Cause::Background => {
                 let (app, by_cpu) = self.culprit(usual)?;
@@ -177,7 +184,7 @@ impl Moment<'_> {
                 } else {
                     (format!("{name} moved {:.0} MB/s of files.", app.io), format!("{io:.0} to {:.0} MB/s", app.io))
                 };
-                sign(note, &tip_for(name), proof)
+                sign(note, &tip_for(name), proof).map(|s| Sign { app: name.clone(), ..s })
             }
             Cause::VideoMemory => {
                 let full = self.max(|r| r.vram / r.vram_size) * 100.0;
@@ -260,6 +267,7 @@ fn tip_for(name: &str) -> String {
         }
         _ if lower == "msmpeng.exe" => "Windows was scanning. Try a scan when you are not playing.".into(),
         _ if lower == "tiworker.exe" || lower == "trustedinstaller.exe" => "Windows was updating. Let it finish first.".into(),
+        _ if lower == "memory compression" => "RAM was filling up. Try closing other apps first.".into(),
         _ => format!("Try closing {} while you play.", name.strip_suffix(".exe").unwrap_or(name)),
     }
 }
@@ -337,6 +345,7 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
                 cause: Cause::Unclear,
                 note: "Nothing measured changed.".into(),
                 tip: "Record again to see if it repeats.".into(),
+                app: String::new(),
                 proof: String::new(),
             });
             if sign.cause != Cause::Unclear {
@@ -347,7 +356,7 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
                 }
             }
             let (second, ms) = (e.from as u32, e.ms.round() as u32);
-            Stutter { at: place(e.from), second, ms, cause: sign.cause, note: sign.note, tip: sign.tip }
+            Stutter { at: place(e.from), second, ms, cause: sign.cause, note: sign.note, tip: sign.tip, app: sign.app }
         })
         .collect();
 
@@ -387,16 +396,59 @@ pub fn analyse(rec: &Recording, title: &str, sensitivity: u8) -> Session {
         stutters,
         evidence,
         apps: unusual(rec, &usual),
+        facts: facts(rec, &usual, play, &loads),
+        errors: rec.errors.clone(),
     }
 }
 
-/// The upscaler and the frame generation in one line. The text is from a file, so it is kept short.
-fn boost([upscaler, maker]: &[String; 2]) -> String {
-    let word = |s: &String, what: &str| {
-        let s: String = s.chars().filter(|&c| crate::font::has(c)).take(20).collect();
-        (!s.is_empty() && s != "Off").then(|| format!("{s} {what}"))
+/// What suggestions are made from. `play` is the frames without loading.
+fn facts(rec: &Recording, usual: &Usual, mut play: Vec<u32>, loads: &impl Fn(f32, f32) -> bool) -> Facts {
+    let mut part = |p: f32| {
+        let at = (play.len() as f32 * p) as usize;
+        if play.is_empty() { 0.0 } else { *play.select_nth_unstable(at).1 as f32 }
     };
-    [word(upscaler, "upscaling"), word(maker, "frame gen")].into_iter().flatten().collect::<Vec<_>>().join(", ")
+    let (fast, mid, slow) = (part(0.1), part(0.5), part(0.9));
+    // One high reading can be chance, so the highest twentieth is left out.
+    let mut vram: Vec<f32> = rec.samples.iter().filter(|s| !loads(s.0, s.0)).map(|s| s.1.vram / s.1.vram_size * 100.0).filter(|v| v.is_finite()).collect();
+    let high = vram.len() * 19 / 20;
+    let vram = if vram.is_empty() { f32::NAN } else { *vram.select_nth_unstable_by(high, f32::total_cmp).1 };
+    let [upscaler, maker] = known(&rec.boost);
+    let times = maker.rsplit(' ').next().and_then(|t| t.strip_suffix('x')?.parse().ok()).unwrap_or(1.0);
+    Facts {
+        gpu: usual.r.gpu,
+        gpu_temp: usual.r.gpu_temp,
+        gpu_ghz: usual.r.gpu_ghz,
+        cpu_ghz: usual.r.cpu_ghz,
+        ram: usual.r.ram / usual.r.ram_size * 100.0,
+        core: usual.r.core,
+        vram,
+        vram_size: usual.r.vram_size,
+        held: if slow > 0.0 { (1e6 / slow) as u32 } else { 0 },
+        steady: fast >= mid * 0.93 && slow <= mid * 1.07,
+        upscaler,
+        maker,
+        times,
+    }
+}
+
+/// The upscaler and the frame generation in a recording, as far as it can be trusted. The text is
+/// from a file, so it is kept short.
+fn known([upscaler, maker]: &[String; 2]) -> [String; 2] {
+    let clean = |s: &str| s.chars().filter(|&c| crate::font::has(c)).take(20).collect();
+    // Version 0.3.0 noted every upscaler that a game had loaded, such as "FSR, DLSS, XeSS". Which one
+    // was in use is not known then, and neither is who made the other frames. Only their number was measured.
+    if upscaler.contains(',') {
+        let sure = |t: &&str| t.ends_with('x') || *t == "Off";
+        return [String::new(), clean(maker.rsplit(' ').next().filter(sure).unwrap_or(""))];
+    }
+    [clean(upscaler), clean(maker)]
+}
+
+/// The upscaler and the frame generation in words.
+fn boost(noted: &[String; 2]) -> [String; 2] {
+    let word = |s: &str, what: &str| if s.is_empty() || s == "Off" { String::new() } else { format!("{s} {what}") };
+    let [upscaler, maker] = known(noted);
+    [word(&upscaler, "upscaling"), word(&maker, "frame gen")]
 }
 
 /// `play` is the frames without loading.
@@ -492,10 +544,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upscaling_and_frame_generation_become_one_line() {
-        let line = |a: &str, b: &str| boost(&[a.into(), b.into()]);
-        assert_eq!(line("DLSS", "DLSS 2x"), "DLSS upscaling, DLSS 2x frame gen");
-        assert_eq!([line("FSR", "Off"), line("", "2x"), line("", "")], ["FSR upscaling", "2x frame gen", ""]);
+    fn upscaling_and_frame_generation_become_words() {
+        let words = |a: &str, b: &str| boost(&[a.into(), b.into()]);
+        assert_eq!(words("DLSS", "DLSS 2x"), ["DLSS upscaling", "DLSS 2x frame gen"]);
+        assert_eq!([words("FSR", "Off"), words("", "2x"), words("", "")], [["FSR upscaling", ""], ["", "2x frame gen"], ["", ""]]);
+        // Recordings of 0.3.0 can hold a list, which does not say what was in use.
+        assert_eq!(words("FSR, DLSS, XeSS", "XeSS 3x"), ["", "3x frame gen"]);
+        assert_eq!([words("FSR, DLSS", "Off"), words("FSR, DLSS", "XeSS"), words("FSR, DLSS", "")], [["", ""]; 3]);
+    }
+    #[test]
+    fn facts_are_how_the_game_usually_ran() {
+        let mut rec = game(|_, _, r, _| (r.gpu, r.vram, r.vram_size) = (71.0, 9.0, 12.0));
+        rec.boost = ["DLSS".into(), "DLSS 4x".into()];
+        let f = analyse(&rec, "", 1).facts;
+        assert_eq!((f.gpu, f.vram, f.steady, f.times), (71.0, 75.0, true, 4.0));
+        assert!((97..=100).contains(&f.held), "{}", f.held);
+        // Every fifth frame takes twice as long.
+        rec.frames.iter_mut().step_by(5).for_each(|f| *f *= 2);
+        rec.boost = ["FSR, DLSS".into(), "XeSS 3x".into()];
+        let f = analyse(&rec, "", 1).facts;
+        assert_eq!((f.steady, f.times, f.upscaler.as_str(), f.maker.as_str()), (false, 3.0, "", "3x"));
+        assert!((48..=50).contains(&f.held), "{}", f.held);
+        let f = analyse(&Recording::default(), "", 1).facts;
+        assert!(f.gpu.is_nan() && f.vram.is_nan() && f.held == 0);
     }
     use crate::record::tests::reading;
 

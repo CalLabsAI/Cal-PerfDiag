@@ -8,7 +8,6 @@ use crate::font::{self, Face, width};
 use crate::model::{BUILT_IN, CORAL, Cfg, Family, Font, LIGHTS, THEMES, built_in, sample};
 use crate::overlay::Plan;
 use crate::paint::{Canvas, Rect};
-use crate::update::Update;
 use crate::view;
 use std::fmt::Write;
 
@@ -165,19 +164,20 @@ fn news() -> Canvas {
     let w = (WIDE - GAP) / 2.0;
     let place = |i: usize| Rect::new(LEFT + (i % 2) as f32 * (w + GAP), 94.0 + (i / 2) as f32 * ROW, w, TALL);
 
-    part(&mut c, place(0), 384.0, |a| a.act(Act::Go(Screen::Live)));
-    scene(&mut c, place(1), &built_in(1), 18.0);
-    part(&mut c, place(2), 134.0, |a| a.act(Act::Go(Screen::Report)));
-    part(&mut c, place(3), 434.0, |a| {
-        a.update = Update::Newest;
-        a.act(Act::Go(Screen::Settings));
+    part(&mut c, place(0), 367.0, |a| a.act(Act::Go(Screen::Report)));
+    part(&mut c, place(1), 128.0, |a| a.act(Act::Go(Screen::Suggestions)));
+    part(&mut c, place(2), 122.0, |a| a.act(Act::Go(Screen::Changes)));
+    part(&mut c, place(3), 122.0, |a| {
+        a.act(Act::Go(Screen::Expected));
+        a.act(Act::Expect(0));
+        a.expected = Some(crate::expect::predict("Sample Game", &sample::sessions()));
     });
 
     let cards = [
-        ("Upscaling and frame gen", "See DLSS, FSR or XeSS while you play, and how many FPS the game makes by itself."),
-        ("GPU use from the driver", "NVIDIA cards are read through their own driver, as Windows' counter can stand still for seconds."),
-        ("Lines, not dots", "Reports and overlays draw frame times as a line too, so every spike is easy to read."),
-        ("Check for updates", "A button in Settings asks GitHub for the newest release. It never asks by itself."),
+        ("Simpler reports", "Each line gives its answer at once and opens a page with the rest."),
+        ("Settings to try", "Choose performance, quality or stability, and get a few settings to try, each with what was measured."),
+        ("What changed", "Every report is set next to your last five games of the same title."),
+        ("Expected FPS", "See how a game will probably run on this PC, also before you have played it."),
     ];
     for (i, (title, text)) in cards.into_iter().enumerate() {
         let r = place(i);

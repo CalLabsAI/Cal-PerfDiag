@@ -3,14 +3,13 @@
 //! Draws the icons of the Stream Deck plugin, checks that its files belong together, and tries the
 //! real plugin against the real window procedure and a stand-in for the Stream Deck software.
 #![allow(dead_code)] // The plugin uses the rest.
-#[path = "../streamdeck/src/json.rs"]
-mod json;
 #[path = "../streamdeck/src/perfdiag.rs"]
 pub mod perfdiag;
 #[path = "../streamdeck/src/ws.rs"]
 mod ws;
 
 use crate::app::{App, Options};
+use crate::json;
 use crate::model::{GRAPH, READING, READINGS, sample};
 use crate::paint::{Canvas, LOGO, Rect};
 use crate::shared::Command;
@@ -492,4 +491,20 @@ fn play(class: &str, window: usize, app: &Window) {
 
     deck.frame(0x88, &[]);
     assert!(plugin.0.wait().unwrap().success());
+}
+
+/// Shows what the running app says about the game, for ten seconds, without changing anything.
+#[test]
+#[ignore]
+fn what_the_app_shows_now() {
+    for _ in 0..10 {
+        match perfdiag::PerfDiag::new(crate::shared::WINDOW).look() {
+            Some(s) => {
+                let of = |i: usize| s.readings.get(i).map_or("", |r| r.1.as_str());
+                println!("{}: {} FPS, upscaling {:?}, frame gen {:?}, loading {}", s.game, of(0), of(19), of(20), s.loading);
+            }
+            None => println!("the app is not running"),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }

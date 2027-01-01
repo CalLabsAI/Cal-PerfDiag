@@ -1,6 +1,6 @@
 [package]
 name = "perfdiag-setup"
-version = "0.3.0"
+version = "0.5.5"
 license = "MIT AND OFL-1.1"
 edition = "2024"
 description = "Installs, updates and removes PerfDiag"

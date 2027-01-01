@@ -71,6 +71,11 @@ const AFTER: f32 = 1.5;
 /// Seconds after the start in which a game may still be starting up. That it has not drawn
 /// properly yet counts as one sign.
 const STARTING: f32 = 30.0;
+/// Loading that begins within this many seconds of finding a game that was just launched is part of
+/// its start-up. So is all that came before it: logos, shaders and menus are no play.
+const LAUNCH: f32 = 45.0;
+/// Seconds after that loading in which a game can still be catching up, as long as it shows.
+const CATCHES_UP: f32 = 10.0;
 /// Percent of GPU use, and seconds of it, that show that start-up is over.
 const SETTLED: (f32, f32) = (40.0, 5.0);
 /// Seconds of play needed to say what is usual.
@@ -131,6 +136,8 @@ pub struct Found {
     pub list: Vec<(f32, f32)>,
     /// Where something began at the end that may still turn out to be loading.
     pub open: Option<f32>,
+    /// Where the start-up of a game that was just launched ended, which is in `list` too.
+    pub start: f32,
 }
 
 /// Whether any of the time between two moments is loading.
@@ -195,6 +202,8 @@ pub struct Log {
     last: f32,
     /// Cells at which drawing stopped for so long that the time was not recorded at all.
     breaks: Vec<usize>,
+    /// The game was launched a moment before it was found.
+    pub launched: bool,
 }
 
 /// What this game looks like while it is played.
@@ -215,6 +224,8 @@ struct Cell {
     quiet: bool,
     core: bool,
     sure: bool,
+    /// The game takes in data or unpacks it, whatever its frames do.
+    moves: bool,
 }
 
 fn middle(mut v: Vec<f32>, part: f32) -> f32 {
@@ -315,8 +326,26 @@ impl Log {
         let judged = judge(&shapes, senses, &Usual::of(&shapes, senses), first == 0);
         let (runs, open) = runs(&judged, &shapes);
         let at = |cell: usize| ((first + cell) as f64 * CELL) as f32;
-        Found { list: join(runs, &breaks, &judged, at), open: open.map(|o| at(o) - BEFORE) }
+        let start = if self.launched && first == 0 { launch(&runs, &breaks, &judged).map_or(0.0, at) } else { 0.0 };
+        let mut list = join(runs, &breaks, &judged, at);
+        if start > 0.0 {
+            let end = list.iter().filter(|l| l.0 <= start).fold(start, |e, l| e.max(l.1));
+            list.retain(|l| l.0 > start);
+            list.insert(0, (0.0, end));
+        }
+        let start = if start > 0.0 { list[0].1 } else { 0.0 };
+        Found { list, open: open.map(|o| at(o) - BEFORE), start }
     }
+}
+
+/// The cell at which the start-up of a launched game ends, if it loaded something.
+fn launch(runs: &[(usize, usize)], breaks: &[usize], judged: &[Cell]) -> Option<usize> {
+    let all = runs.iter().copied().chain(breaks.iter().map(|&b| (b, b)));
+    let loaded = all.filter(|r| r.0 < cells(LAUNCH)).map(|r| r.1).max()?;
+    let most = (loaded + cells(CATCHES_UP)).min(judged.len());
+    // A second without any of it means that the game has caught up.
+    let busy = |i: &usize| judged[*i..(i + cells(1.0)).min(judged.len())].iter().any(|c| c.moves);
+    Some((loaded..most).take_while(busy).last().map_or(loaded, |i| i + 1))
 }
 
 fn judge(shapes: &[Shape], senses: &[Sign], usual: &Usual, start: bool) -> Vec<Cell> {
@@ -366,7 +395,7 @@ fn judge(shapes: &[Shape], senses: &[Sign], usual: &Usual, start: bool) -> Vec<C
             // Nothing says that the GPU went quiet, so everything else has to agree.
             !busy(i) && stuck && reads && (grows || works)
         };
-        Cell { stuck, busy: busy(i), quiet, core, sure: core && signs >= SURE }
+        Cell { stuck, busy: busy(i), quiet, core, sure: core && signs >= SURE, moves: reads || works }
     };
     (0..shapes.len()).map(cell).collect()
 }
@@ -728,6 +757,33 @@ pub mod tests {
     }
 
     #[test]
+    fn the_start_up_of_a_launched_game_is_no_play() {
+        for fps in RATES {
+            // Logos on a busy GPU, the first world, and a few seconds of catching up in it.
+            let g = Game::new("", fps)
+                .part(12.0, 18.0, crawl)
+                .part(18.0, 24.0, |_, n| (n.cpu, n.reads) = (70.0, 300.0))
+                .stutters(&[3.0, 7.0, 9.0, 20.0, 22.0], 90.0, |_| ())
+                .stutters(&[40.0, 90.0], 90.0, |_| ());
+            let made = g.make();
+            let stutters = |launched: bool| {
+                let list = listed(&made, launched);
+                (analyse(&Recording { loading: Some(list.clone()), ..g.make().rec }, "", 1).stutters.len(), list)
+            };
+            let (count, list) = stutters(true);
+            assert_eq!((count, list.len(), list[0].0), (2, 1, 0.0), "{fps}: {list:?}");
+            assert!((23.5..27.0).contains(&list[0].1), "{fps}: {list:?}");
+            assert_eq!(stutters(false).0, 7, "PerfDiag was opened in the middle of a game");
+        }
+        // A game that loads nothing at first, or only later, was played from the start.
+        for from in [200.0, 60.0] {
+            let g = Game::new("", 60.0).part(from, from + 8.0, crawl).stutters(&[3.0, 7.0, 30.0], 90.0, |_| ());
+            let list = listed(&g.make(), true);
+            assert_eq!((list.len(), g.hidden(&list)), (usize::from(from < 100.0), 0), "{list:?}");
+        }
+    }
+
+    #[test]
     fn a_recording_that_is_nearly_all_loading_is_reported_whole() {
         let g = Game { seconds: 45.0, ..Game::new("", 60.0) }.part(0.0, 30.0, crawl);
         let rec = g.make().rec;
@@ -802,7 +858,11 @@ pub mod tests {
 
     /// What the app writes at the end of a recording.
     pub fn noted(made: &Made) -> Vec<(f32, f32)> {
-        let mut log = Log::default();
+        listed(made, false)
+    }
+
+    fn listed(made: &Made, launched: bool) -> Vec<(f32, f32)> {
+        let mut log = Log { launched, ..Log::default() };
         made.rec.frames.iter().for_each(|&f| log.frame(f64::from(f) / 1e6));
         for ((at, r), own) in made.rec.samples.iter().zip(&made.own) {
             let other = made.rec.looks.iter().find(|l| l.at >= *at).and_then(|l| l.apps.first());

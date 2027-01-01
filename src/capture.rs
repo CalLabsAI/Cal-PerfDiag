@@ -4,9 +4,11 @@
 //! when there is something new, and capture never waits for it.
 use crate::analyse::{SHORTEST, Spotter, size};
 use crate::boost::{self, Boost};
+use crate::errors;
 use crate::font;
 use crate::loading;
-use crate::model::{HISTORY, LOOKS, Live, Problem, READINGS};
+use crate::pace::Pace;
+use crate::model::{HISTORY, LOOKS, Live, LogError, Problem, READINGS};
 use crate::name::{self, Name};
 use crate::record::{self, Writer};
 use crate::sensors::{Programs, Reading, Scan, Sensors, Usage};
@@ -119,6 +121,14 @@ struct Front {
     window: isize,
     /// Large enough to be a game.
     big: bool,
+}
+
+/// Whether the mouse pointer is on screen.
+fn pointer() -> bool {
+    unsafe {
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..std::mem::zeroed() };
+        GetCursorInfo(&mut info) != 0 && info.flags & CURSOR_SHOWING != 0
+    }
 }
 
 fn front() -> Front {
@@ -258,11 +268,16 @@ const BREAK: f64 = 5.0;
 /// Tenths of a second in the overlay's graph.
 const POINTS: usize = 40;
 
+/// A game that runs for less than this many seconds when it is found was just launched.
+const LAUNCHED: f32 = 90.0;
+
 /// Everything measured about the current game. Knows nothing about Windows.
 struct Play {
     chain: Option<u64>,
     /// Counter value of the last frame. `None` after a pause.
     last: Option<i64>,
+    /// Evens out the bursts that frame generation makes.
+    pace: Pace,
     /// Counter steps in a second.
     freq: f64,
     /// Seconds of play so far.
@@ -278,11 +293,13 @@ struct Play {
     slow_end: f64,
     /// Slowest frame in each tenth of a second, for the graphs.
     tenths: VecDeque<f32>,
-    /// Frames that may still turn out to be loading: when each ended, and its milliseconds.
-    /// They count towards the lows and the stutters once that is known.
-    held: VecDeque<(f64, f32)>,
+    /// Frames that may still turn out to be loading: when each ended, its milliseconds, and whether
+    /// the game always takes as long. They count towards the lows and the stutters once that is known.
+    held: VecDeque<(f64, f32, bool)>,
     log: loading::Log,
     loading: bool,
+    /// Where the start-up of a launched game ended. Nothing before it counts.
+    start: f32,
     /// The game was found a moment ago, and may still be starting up.
     starting: bool,
 }
@@ -307,6 +324,7 @@ impl Play {
         Self {
             chain: None,
             last: None,
+            pace: Pace::default(),
             freq: freq as f64,
             clock: 0.0,
             seen: 0.0,
@@ -320,6 +338,7 @@ impl Play {
             held: VecDeque::new(),
             log: loading::Log::default(),
             loading: false,
+            start: 0.0,
             starting: true,
         }
     }
@@ -330,12 +349,15 @@ impl Play {
         // The frames around a switch are from both sides of it, so they are not counted either.
         let count = used && self.used;
         if used != self.used {
+            self.rest(self.used);
             (self.used, self.last, self.loading) = (used, None, false);
         }
         let chain = pick_chain(all, pid, self.chain);
         if chain != self.chain {
+            self.rest(count);
             (self.chain, self.last) = (chain, None);
         }
+        let mut even = vec![];
         for f in all.iter().filter(|f| f.pid == pid && Some(f.chain) == chain) {
             let Some(last) = self.last else {
                 self.last = Some(f.at);
@@ -347,6 +369,7 @@ impl Play {
             }
             self.last = Some(f.at);
             if time > BREAK {
+                self.rest(count);
                 if count {
                     self.log.pause();
                 }
@@ -354,9 +377,9 @@ impl Play {
             }
             if count {
                 each((time * 1e6).round() as u32);
-                self.count(time);
             }
-            self.show(time);
+            self.pace.add(time, |t, usual| even.push((t, usual)));
+            even.drain(..).for_each(|e| self.take(e, count));
         }
         if used && !count {
             self.last = None; // So that the first counted frame starts after the switch.
@@ -364,6 +387,20 @@ impl Play {
         while self.recent.front().is_some_and(|r| r.0 < self.seen - 1.0) {
             self.recent.pop_front();
         }
+    }
+
+    /// Takes in the last burst as it is, because something cut it short.
+    fn rest(&mut self, count: bool) {
+        let mut even = vec![];
+        self.pace.end(|t, usual| even.push((t, usual)));
+        even.drain(..).for_each(|e| self.take(e, count));
+    }
+
+    fn take(&mut self, (time, usual): (f64, bool), count: bool) {
+        if count {
+            self.count(time, usual);
+        }
+        self.show(time);
     }
 
     /// Adds a frame to the figures and graphs of this moment.
@@ -375,10 +412,10 @@ impl Play {
     }
 
     /// Adds a frame to the figures of the whole game.
-    fn count(&mut self, time: f64) {
+    fn count(&mut self, time: f64, usual: bool) {
         self.clock += time;
         self.log.frame(time);
-        self.held.push_back((self.clock, time as f32 * 1000.0));
+        self.held.push_back((self.clock, time as f32 * 1000.0, usual));
     }
 
     /// Takes in what the sensors say, and counts the frames that are certainly not loading.
@@ -388,20 +425,27 @@ impl Play {
         self.log.sign(loading::Sign::live(at, r, game, busy));
         let found = self.log.recent(at);
         self.loading = loading::touches(&found.list, at - 0.01, at);
+        if found.start > self.start {
+            // What was counted so far turns out to be the start-up.
+            self.start = found.start;
+            self.lengths = Lengths { counts: vec![0; 2000], total: 0 };
+            self.spotter.forget();
+            (self.stutters, self.slow_end) = (0, f64::MIN);
+        }
         // Until a game has shown how it plays, its start-up can look like slow play.
         self.starting &= !self.log.settled();
         if self.starting {
             return;
         }
         let sure = (self.clock - loading::HOLD).min(found.open.map_or(f64::MAX, f64::from));
-        while let Some(&(end, ms)) = self.held.front().filter(|h| h.0 <= sure) {
+        while let Some(&(end, ms, usual)) = self.held.front().filter(|h| h.0 <= sure) {
             self.held.pop_front();
             let from = end - f64::from(ms) / 1000.0;
             if loading::touches(&found.list, from as f32, end as f32) {
                 continue;
             }
             self.lengths.add(ms);
-            if self.spotter.slow(ms) {
+            if self.spotter.slow(ms) && !usual {
                 self.stutters += u32::from(from - self.slow_end > 0.25);
                 self.slow_end = end;
             }
@@ -472,34 +516,54 @@ fn describe(live: &mut Live, r: &Reading, game: Option<&Usage>, busiest: Option<
 
 /// Shows which upscaler and frame generation were found, and from how many frames the others were made.
 fn describe_boost(live: &mut Live, b: &boost::Found) {
-    let or = |s: &String| if s.is_empty() { "None found".into() } else { s.clone() };
-    let loaded = |s: &String| if s.is_empty() { String::new() } else { "loaded by the game".to_string() };
+    let or = |s: &String, loaded: usize| match (s.is_empty(), loaded) {
+        (false, _) => s.clone(),
+        (true, 0..=1) => "None found".into(),
+        _ => "Not sure".to_string(),
+    };
+    let note = |s: &String, loaded: usize| match (s.is_empty(), loaded) {
+        (false, 0..=1) => "loaded by the game".into(),
+        (false, _) => "in use".into(),
+        (true, 0..=1) => String::new(),
+        _ => format!("{loaded} loaded by the game"),
+    };
     let fps = live.values[0].parse::<f32>().unwrap_or(0.0);
     let from = match b.times {
+        _ if b.paused => "paused by the game".into(),
+        _ if b.idle => "adds no frames".into(),
         Some(t) if t > 1.0 && fps > 0.0 => format!("from {:.0} FPS", fps / t),
+        Some(_) if !b.before.is_empty() => format!("{} before", b.before),
         Some(_) => String::new(),
-        None => loaded(&b.maker),
+        None => note(&b.maker, b.loaded[1]),
     };
-    live.rows[5] = ["Upscaling".into(), or(&b.upscaler), loaded(&b.upscaler)];
-    live.rows[6] = ["Frame gen".into(), or(&b.maker), from];
+    live.rows[5] = ["Upscaling".into(), or(&b.upscaler, b.loaded[0]), note(&b.upscaler, b.loaded[0])];
+    live.rows[6] = ["Frame gen".into(), or(&b.maker, b.loaded[1]), from];
     (live.values[19], live.values[20]) = (b.upscaler.clone(), b.maker.clone());
 }
 
 /// A recording in progress, with its own clock because it can start in the middle of a game.
 struct Tape {
     writer: Writer,
+    /// Seconds since 1970.
+    began: u64,
     /// Where it started on the clock of `Play`.
     start: f64,
     clock: f64,
     flushed: f64,
     /// Every mix of upscaling and frame generation so far, and how often it was seen.
     boosts: Vec<(boost::Found, u32)>,
+    /// The most frames that were made of one.
+    burst: u8,
 }
 
 impl Tape {
-    fn boost(&mut self, now: boost::Found) {
+    fn boost(&mut self, now: boost::Found, burst: u8) {
+        self.burst = self.burst.max(burst);
+        if now.paused {
+            return; // A menu is not what the game ran with.
+        }
         // The exact number of frames always differs a little.
-        let now = boost::Found { times: None, ..now };
+        let now = boost::Found { times: None, loaded: [0; 2], before: String::new(), ..now };
         match self.boosts.iter_mut().find(|b| b.0 == now) {
             Some(b) => b.1 += 1,
             None => self.boosts.push((now, 1)),
@@ -531,7 +595,8 @@ impl Game {
     fn close(&mut self) -> bool {
         let Some(t) = self.tape.take() else { return false };
         let loading = self.play.log.all(t.start as f32, (t.start + t.clock) as f32);
-        finish(t, &loading)
+        let began = t.began;
+        finish(t, &loading, || errors::look(&self.name.path, &self.name.name, began, record::now()))
     }
 }
 
@@ -690,16 +755,19 @@ impl<'a> Worker<'a> {
         }
         self.told = None;
         let mut sensors = Sensors::new();
+        let mut programs = Programs::default();
+        let mut play = Play::new(self.freq, orders.sensitivity);
+        play.log.launched = programs.age(front.pid).is_some_and(|a| a < LAUNCHED);
         let mut game = Game {
             pid: front.pid,
             window: front.window,
             boost: Boost::new(&name.path),
             name,
             exe,
-            play: Play::new(self.freq, orders.sensitivity),
+            play,
             reading: sensors.read(),
             sensors,
-            programs: Programs::default(),
+            programs,
             scan: None,
             visible: true,
             exclusive: false,
@@ -723,7 +791,8 @@ impl<'a> Worker<'a> {
         }
         g.visible = in_view(g.window as HWND);
         if active || g.visible {
-            let Game { play, tape, .. } = g;
+            let Game { play, tape, boost, .. } = g;
+            play.pace.set(boost.burst());
             play.frames(frames, g.pid, active, |micros| {
                 if let Some(t) = tape {
                     t.clock += f64::from(micros) / 1e6;
@@ -731,7 +800,7 @@ impl<'a> Worker<'a> {
                 }
             });
             let shown = frames.iter().filter(|f| f.pid == g.pid && Some(f.chain) == g.play.chain).count();
-            g.boost.count(g.pid, shown, marks);
+            g.boost.count(g.pid, shown, marks, pointer());
             g.reading = g.sensors.read();
         } else {
             g.boost.pause();
@@ -750,8 +819,23 @@ impl<'a> Worker<'a> {
             }
             g.scan = Some(scan);
             g.boost.look(g.pid);
+            g.boost.watch(g.pid, active && !g.play.loading);
+            #[cfg(feature = "boost-log")]
+            {
+                use std::io::Write;
+                let file = self.folder.parent().unwrap_or(&self.folder).join("boost-log.txt");
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(file) {
+                    let mut chains = std::collections::BTreeMap::new();
+                    frames.iter().filter(|f| f.pid == g.pid).for_each(|f| *chains.entry(f.chain).or_insert(0) += 1);
+                    let time = record::time_of_day(&record::local(record::now()));
+                    let _ = writeln!(
+                        f, "{time} {} {} front {active} loading {} chain {:?} of {chains:?} | {} | said {:?}",
+                        record::now(), g.pid, g.play.loading, g.play.chain, g.boost.log(), crate::trace::said::take()
+                    );
+                }
+            }
             if let Some(t) = g.tape.as_mut().filter(|_| active && !g.play.loading) {
-                t.boost(g.boost.found());
+                t.boost(g.boost.found(), g.boost.steady());
             }
             // A different game may have been started while this one is still open.
             let other = !active && self.finder.look(frames, front, 0.25) && another_game(&mut self.passed, front.pid, orders);
@@ -831,7 +915,7 @@ fn tape(folder: &Path, name: &str) -> Option<Tape> {
         start += 1;
         w
     })?;
-    Some(Tape { writer, start: 0.0, clock: 0.0, flushed: 0.0, boosts: vec![] })
+    Some(Tape { writer, began: record::now(), start: 0.0, clock: 0.0, flushed: 0.0, boosts: vec![], burst: 0 })
 }
 
 /// A recording longer than this is always kept, in case it was taken for loading by mistake.
@@ -839,7 +923,7 @@ const KEEP: f32 = 120.0;
 
 /// Returns whether there is a recording worth showing. A game that was closed while it was still
 /// loading is as little worth a report as one that ran for a few seconds.
-fn finish(mut t: Tape, loading: &[(f32, f32)]) -> bool {
+fn finish(mut t: Tape, loading: &[(f32, f32)], look: impl FnOnce() -> Vec<LogError>) -> bool {
     let all = t.clock as f32;
     if all < KEEP && all - loading::length(loading) < SHORTEST {
         t.writer.discard();
@@ -848,6 +932,12 @@ fn finish(mut t: Tape, loading: &[(f32, f32)]) -> bool {
     t.writer.encoder.loading(loading);
     if let Some((most, _)) = t.boosts.iter().max_by_key(|b| b.1) {
         t.writer.encoder.boost(&most.upscaler, &most.maker);
+    }
+    // Everything else is safe on disk before this, as it reads files of others.
+    let _ = t.writer.flush();
+    t.writer.encoder.errors(&look());
+    if t.burst > 1 {
+        t.writer.encoder.burst(t.burst);
     }
     // When this fails the earlier parts are still on disk.
     let _ = t.writer.flush();
@@ -973,6 +1063,49 @@ mod tests {
         assert_eq!((&live.rows[4][1..], live.loading), (&["1".to_string(), "last at 0:10".to_string()][..], false));
     }
 
+    #[test]
+    fn bursts_of_generated_frames_are_no_stutters() {
+        let burst = |p: &mut Play, from: i64| {
+            // 4x at 240 FPS: three frames a millisecond apart, and the next after the rest.
+            let frames = (0..60).map(|i| Present { pid: 7, chain: 5, at: from + i / 4 * 166_667 + i % 4 * 10_000 });
+            p.frames(&frames.collect::<Vec<_>>(), 7, true, |_| ());
+            p.judge(p.last.unwrap(), &record::tests::reading(), None);
+        };
+        let play = |most: usize| {
+            let mut p = Play::new(FREQ, 1);
+            p.pace.set(most);
+            (0..80).for_each(|i| burst(&mut p, i * 15 * 166_667));
+            (p.stutters > 0, p.lows()[0])
+        };
+        let (stutters, low) = play(4);
+        let (seeming, lower) = play(1);
+        assert!(seeming && !stutters && low > lower * 2.0, "{low} {lower}");
+    }
+
+    #[test]
+    fn a_launch_takes_its_stutters_back() {
+        let mut p = Play::new(FREQ, 1);
+        p.log.launched = true;
+        let mut at = 0;
+        let mut quarter = |p: &mut Play, step: i64, gpu: f32, disk: f32| {
+            p.frames(&run(7, 5, at, step, FREQ / 4 / step), 7, true, |_| ());
+            at += FREQ / 4 / step * step;
+            let r = Reading { gpu, disk, cpu: if disk > 50.0 { 80.0 } else { 20.0 }, ..record::tests::reading() };
+            p.judge(at, &r, None);
+        };
+        for i in 0..40 {
+            quarter(&mut p, if i == 30 { FREQ / 8 } else { 69_444 }, 95.0, 1.0);
+        }
+        assert_eq!(p.stutters, 1, "a logo screen that stuttered");
+        (0..24).for_each(|_| quarter(&mut p, FREQ / 8, 3.0, 400.0));
+        (0..24).for_each(|_| quarter(&mut p, 69_444, 95.0, 1.0));
+        assert_eq!(p.stutters, 0, "it loaded, so that was the start-up");
+        assert!(p.lows()[0] > 100.0, "{:?}", p.lows());
+        quarter(&mut p, FREQ / 8, 95.0, 1.0);
+        (0..16).for_each(|_| quarter(&mut p, 69_444, 95.0, 1.0));
+        assert_eq!(p.stutters, 1, "and play counts as always");
+    }
+
     /// Plays the made-up games of `loading` as the capture thread would see them.
     #[test]
     fn live_play_agrees_with_the_report_and_takes_nothing_back() {
@@ -1037,7 +1170,7 @@ mod tests {
 
     #[test]
     fn upscaling_and_frame_generation_are_shown_and_recorded() {
-        let found = |up: &str, maker: &str, times| boost::Found { upscaler: up.into(), maker: maker.into(), times };
+        let found = |up: &str, maker: &str, times| boost::Found { upscaler: up.into(), maker: maker.into(), times, loaded: [1; 2], ..Default::default() };
         let mut live = Live::default();
         live.values[0] = "144".into();
         describe_boost(&mut live, &found("DLSS", "DLSS 2x", Some(2.0)));
@@ -1046,18 +1179,35 @@ mod tests {
         assert_eq!(live.values[19..], ["DLSS", "DLSS 2x"]);
         describe_boost(&mut live, &found("", "Off", Some(1.0)));
         assert_eq!((&live.rows[5][1..], &live.rows[6][1..]), (&["None found".into(), String::new()][..], &["Off".into(), String::new()][..]));
+        describe_boost(&mut live, &boost::Found { before: "DLSS 4x".into(), ..found("", "Off", Some(1.0)) });
+        assert_eq!(live.rows[6][1..], ["Off", "DLSS 4x before"]);
+        describe_boost(&mut live, &boost::Found { idle: true, ..found("", "DLSS 1x", Some(1.0)) });
+        assert_eq!(live.rows[6][1..], ["DLSS 1x", "adds no frames"]);
+        describe_boost(&mut live, &boost::Found { paused: true, ..found("DLSS", "DLSS 2x", None) });
+        assert_eq!((&live.rows[6][1..], &live.values[20]), (&["DLSS 2x", "paused by the game"].map(String::from)[..], &"DLSS 2x".to_string()));
         describe_boost(&mut live, &found("", "DLSS", None));
         assert_eq!(live.rows[6][1..], ["DLSS", "loaded by the game"]);
+        let several = |up: &str, maker: &str, times| boost::Found { loaded: [3, 2], ..found(up, maker, times) };
+        describe_boost(&mut live, &several("DLSS", "XeSS 2x", Some(2.0)));
+        assert_eq!((&live.rows[5][1..], &live.rows[6][1..]), (&["DLSS", "in use"].map(String::from)[..], &["XeSS 2x", "from 72 FPS"].map(String::from)[..]));
+        describe_boost(&mut live, &several("", "", None));
+        assert_eq!(live.rows[5][1..], ["Not sure", "3 loaded by the game"]);
+        assert_eq!(live.rows[6][1..], ["Not sure", "2 loaded by the game"]);
+        assert_eq!(live.values[19..], ["", ""], "the overlay only shows what is known");
 
         let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-boost", std::process::id()));
         let _ = std::fs::remove_dir_all(&f);
         let mut t = Tape { clock: 300.0, ..tape(&f, "A").unwrap() };
         for (maker, times) in [("Off", 1.0), ("DLSS 2x", 2.0), ("DLSS 2x", 2.1)] {
-            t.boost(found("DLSS", maker, Some(times)));
+            t.boost(found("DLSS", maker, Some(times)), times.round() as u8);
         }
-        assert!(finish(t, &[]));
+        (0..9).for_each(|_| t.boost(boost::Found { paused: true, ..found("DLSS", "FSR 3x", None) }, 2));
+        let error = LogError { file: "a.log".into(), line: "Error: a".into(), times: 1 };
+        assert!(finish(t, &[], || vec![error.clone()]));
         let rec = record::decode(&std::fs::read(&record::list(&f, 1)[0].path).unwrap()).unwrap();
+        assert_eq!(rec.errors, Some(vec![error]));
         assert_eq!(rec.boost, ["DLSS", "DLSS 2x"], "what it ran with most of the time");
+        assert_eq!(rec.burst, 2);
         std::fs::remove_dir_all(&f).unwrap();
     }
 
@@ -1065,16 +1215,16 @@ mod tests {
     fn short_recordings_are_thrown_away() {
         let f = std::env::temp_dir().join(format!("cal-perfdiag-test-{}-tape", std::process::id()));
         let _ = std::fs::remove_dir_all(&f);
-        assert!(!finish(tape(&f, "A").unwrap(), &[]));
+        assert!(!finish(tape(&f, "A").unwrap(), &[], || panic!("nobody will read it")));
         let load = Tape { clock: 60.0, ..tape(&f, "A").unwrap() };
-        assert!(!finish(load, &[(0.0, 45.0)]), "closed while it was still loading");
+        assert!(!finish(load, &[(0.0, 45.0)], Vec::new), "closed while it was still loading");
         let long = Tape { clock: 300.0, ..tape(&f, "A").unwrap() };
-        assert!(finish(long, &[(0.0, 290.0)]), "minutes of play are never thrown away");
+        assert!(finish(long, &[(0.0, 290.0)], Vec::new), "minutes of play are never thrown away");
         std::fs::remove_dir_all(&f).unwrap();
         assert_eq!(record::list(&f, 9).len(), 0);
         let mut long = [tape(&f, "B").unwrap(), tape(&f, "C").unwrap()];
         long.iter_mut().for_each(|t| t.clock = 60.0);
-        assert!(long.into_iter().all(|t| finish(t, &[(5.0, 15.0)])));
+        assert!(long.into_iter().all(|t| finish(t, &[(5.0, 15.0)], Vec::new)));
         assert_eq!(record::list(&f, 9).len(), 2, "two in the same second are both kept");
         std::fs::remove_dir_all(&f).unwrap();
     }

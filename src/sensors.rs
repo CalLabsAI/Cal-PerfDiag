@@ -512,8 +512,8 @@ pub struct Scan {
 }
 
 impl Programs {
-    /// Calls `f` with id, name, CPU time, bytes moved and private RAM of every program.
-    fn each(&mut self, mut f: impl FnMut(u32, &[u16], i64, i64, u64)) {
+    /// Calls `f` with id, name, CPU time, bytes moved, private RAM and start of every program.
+    fn each(&mut self, mut f: impl FnMut(u32, &[u16], i64, i64, u64, i64)) {
         let mut raw: Vec<u64> = vec![];
         loop {
             raw.resize(self.size.max(64 * 1024) / 8, 0);
@@ -535,7 +535,7 @@ impl Programs {
                 let text = p.add(64).cast::<*const u16>().read_unaligned();
                 let length = p.add(56).cast::<u16>().read_unaligned() as usize / 2;
                 let name = if text.is_null() { &[] } else { std::slice::from_raw_parts(text, length) };
-                f(long(80) as u32, name, long(40) + long(48), long(232) + long(240), long(8) as u64);
+                f(long(80) as u32, name, long(40) + long(48), long(232) + long(240), long(8) as u64, long(32));
                 let next = p.cast::<u32>().read_unaligned() as usize;
                 if next == 0 {
                     break;
@@ -547,9 +547,23 @@ impl Programs {
 
     pub fn name(&mut self, pid: u32) -> Option<String> {
         let mut found = None;
-        self.each(|id, name, _, _, _| {
+        self.each(|id, name, _, _, _, _| {
             if id == pid {
                 found = Some(String::from_utf16_lossy(name));
+            }
+        });
+        found
+    }
+
+    /// For how many seconds a program has been running.
+    pub fn age(&mut self, pid: u32) -> Option<f32> {
+        let mut now = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+        let now = i64::from(now.dwHighDateTime) << 32 | i64::from(now.dwLowDateTime);
+        let mut found = None;
+        self.each(|id, _, _, _, _, start| {
+            if id == pid {
+                found = Some((now - start) as f32 / 1e7);
             }
         });
         found
@@ -563,7 +577,7 @@ impl Programs {
         let old = mem::take(&mut self.old);
         let mut new = Vec::with_capacity(old.len() + 16);
         let mut out = Scan { busy: vec![], game: None, guard: None };
-        self.each(|pid, name, cpu, io, ram| {
+        self.each(|pid, name, cpu, io, ram, _| {
             new.push((pid, [cpu, io]));
             if out.guard.is_none() {
                 out.guard = GUARDS.iter().find(|(file, _)| same(name, file)).map(|g| g.1);
@@ -678,6 +692,9 @@ mod tests {
         let threads = std::thread::available_parallelism().unwrap().get() as f32;
         assert!(game.cpu > 50.0 / threads, "{game:?}");
         assert_eq!(p.name(own), Some(game.name));
+        let age = p.age(own).unwrap();
+        assert!((0.1..600.0).contains(&age), "{age}");
+        assert_eq!(p.age(3), None);
         assert!(p.scan(u32::MAX).game.is_none());
         assert_eq!(p.name(u32::MAX), None);
     }

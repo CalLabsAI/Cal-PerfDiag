@@ -12,8 +12,9 @@ use crate::capture::{Capture, NEWS, Orders, in_view};
 use crate::inject::{Hook, Picture, shared::place};
 use crate::record::{self, Entry};
 use crate::remote::{self, Remote};
+use crate::steam::{self, Answer, Ask, Pc};
 use crate::update::{self, Update};
-use crate::{analyse, model, shared, store, view};
+use crate::{advice, analyse, expect, history, model, shared, store, view};
 use std::{
     cell::RefCell,
     mem, ptr,
@@ -73,6 +74,8 @@ struct Shell {
     remote: Remote,
     /// What GitHub said, until the window takes it in.
     asked: Arc<Mutex<Option<Update>>>,
+    /// The same for what Steam said, with the number of the question.
+    steam: Arc<Mutex<Option<(u32, Answer)>>>,
 }
 
 thread_local!(static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) });
@@ -160,6 +163,7 @@ pub fn run() {
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             remote: Remote::new(shared::WINDOW),
             asked: Arc::default(),
+            steam: Arc::default(),
         };
         let (taskbar, command) = (shell.taskbar, shell.remote.message);
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
@@ -311,7 +315,21 @@ fn read(s: &Shell, i: usize) -> Option<record::Recording> {
 fn load(s: &mut Shell, i: usize) {
     let title = s.app.entries.get(i).map(model::Entry::title).unwrap_or_default();
     let report = read(s, i).map(|rec| analyse::analyse(&rec, &title, s.app.opts.sensitivity));
-    s.app.set_report(report);
+    let before = s.sessions.get(i).map(|e| played(s, &e.game, i + 1)).unwrap_or_default();
+    s.app.set_report(report, &before);
+}
+
+/// The newest games of a title that say something about what is usual, from this place in the list on.
+fn played(s: &Shell, game: &str, from: usize) -> Vec<model::Session> {
+    let same = (from..s.sessions.len()).filter(|&n| s.sessions[n].game == game);
+    // With many short ones, looking stops at some point.
+    let all = same.take(4 * history::GAMES).filter_map(|n| read(s, n)).map(|rec| analyse::analyse(&rec, "", s.app.opts.sensitivity));
+    all.filter(|o| !advice::short(o)).take(history::GAMES).collect()
+}
+
+fn predict(s: &mut Shell, i: usize) {
+    let Some(game) = s.sessions.get(i).map(|e| e.game.clone()) else { return };
+    s.app.expected = Some(expect::predict(&game, &played(s, &game, i)));
 }
 
 /// Saves the chosen session as tables and shows the folder.
@@ -338,6 +356,48 @@ fn look_for_update(hwnd: HWND) {
         *asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
         unsafe { PostMessageW(window as HWND, ASKED, 0, 0) };
     });
+}
+
+/// Asks Steam on a thread of its own.
+fn ask_steam(hwnd: HWND, number: u32, what: Ask) {
+    let Some(said) = with(|s| s.steam.clone()) else { return };
+    let window = hwnd as usize;
+    std::thread::spawn(move || {
+        let answer = steam::ask(&what, this_pc);
+        let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+        // A slow answer must not take the place of a newer one.
+        if said.as_ref().is_none_or(|s| s.0 < number) {
+            *said = Some((number, answer));
+        }
+        drop(said);
+        unsafe { PostMessageW(window as HWND, ASKED, 0, 0) };
+    });
+}
+
+/// The graphics cards and the main screen.
+fn this_pc() -> Pc {
+    let mut pc = Pc::default();
+    unsafe {
+        let mut device: DISPLAY_DEVICEW = mem::zeroed();
+        device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        // Every output of a card is listed, so a card comes up several times.
+        for i in 0..64 {
+            if EnumDisplayDevicesW(ptr::null(), i, &mut device, 0) == 0 {
+                break;
+            }
+            let end = device.DeviceString.iter().position(|&c| c == 0).unwrap_or(device.DeviceString.len());
+            let name = String::from_utf16_lossy(&device.DeviceString[..end]);
+            if !pc.cards.contains(&name) {
+                pc.cards.push(name);
+            }
+        }
+        let mut mode: DEVMODEW = mem::zeroed();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 {
+            pc.screen = (mode.dmPelsWidth, mode.dmPelsHeight);
+        }
+    }
+    pc
 }
 
 /// Shows the newest release in the browser. The desktop opens it, because a browser started from
@@ -372,7 +432,7 @@ fn hear(hwnd: HWND) {
     if finished {
         list_sessions();
         with(|s| {
-            if matches!(s.app.screen, Screen::Live | Screen::Report | Screen::Details | Screen::Sessions) {
+            if matches!(s.app.screen, Screen::Live | Screen::Report | Screen::Stutters | Screen::Details | Screen::Suggestions | Screen::Changes | Screen::Errors | Screen::Sessions) {
                 s.app.screen = Screen::Report;
                 s.app.menu = None;
             }
@@ -397,6 +457,9 @@ fn settle() {
         if let Some(i) = s.app.wants.load.take() {
             load(s, i);
         }
+        if let Some(i) = s.app.wants.expect.take() {
+            predict(s, i);
+        }
         (mem::take(&mut s.app.wants), s.main)
     });
     let Some((wants, main)) = taken else { return };
@@ -405,6 +468,9 @@ fn settle() {
     }
     if wants.look {
         look_for_update(main);
+    }
+    if let Some((number, what)) = wants.steam {
+        ask_steam(main, number, what);
     }
     if wants.page {
         show_release();
@@ -848,7 +914,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     None | Some(Act::Nothing | Act::Scroll) => IDC_ARROW,
                     Some(Act::Move) => IDC_SIZEALL,
                     Some(Act::Grip(_)) => IDC_SIZENS,
-                    Some(Act::Name) => IDC_IBEAM,
+                    Some(Act::Name | Act::Search) => IDC_IBEAM,
                     _ => IDC_HAND,
                 };
                 SetCursor(LoadCursorW(ptr::null_mut(), shape));
@@ -924,6 +990,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if let Some(found) = found {
                         s.app.update = found;
                         s.app.wants.draw = true;
+                    }
+                    let said = s.steam.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    if let Some((number, answer)) = said {
+                        s.app.steam_said(number, answer);
                     }
                 });
                 settle();
@@ -1060,6 +1130,7 @@ pub mod testing {
                 sessions: vec![], game: ptr::null_mut(), hook: Hook::default(), claimed: false,
                 taskbar: 0, remote: Remote::new(class),
                 asked: Arc::default(),
+                steam: Arc::default(),
             };
             SHELL.with(|s| *s.borrow_mut() = Some(shell));
             settle();
@@ -1093,6 +1164,15 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shows what the guesses go by on this PC.
+    #[test]
+    #[ignore]
+    fn this_pc_is_known() {
+        let pc = this_pc();
+        println!("{pc:?}");
+        assert!(!pc.cards.is_empty() && pc.screen.0 > 0);
+    }
 
     #[test]
     fn the_plugin_looks_for_the_right_window() {
