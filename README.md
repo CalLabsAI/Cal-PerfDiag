@@ -27,6 +27,15 @@ PerfDiag finds the game you are playing, records every frame, and tells you when
 > [!NOTE]
 > The files are not signed, so Windows may say that it does not know the publisher. PerfDiag also asks for admin rights at each start, because reading frame times needs them.
 
+> [!IMPORTANT]
+> **Microsoft Defender may call the 0.5.5 installer a trojan.** The warning is `Trojan:Win32/Wacatac.B!ml`, and it is about `Cal-PerfDiag-Setup.exe`. We believe that it is a false positive:
+>
+> - `!ml` means that a machine-learning model judged how the file looks. It is not a match with a known virus. New, unsigned installers that hold another program are often flagged like this.
+> - Defender found nothing in `Cal-PerfDiag.exe` or in the Stream Deck plugin, which are the two programs that the installer holds.
+> - All of the code is in this repository, so you can read it and [build it yourself](BUILD.md).
+>
+> Please leave your antivirus on. If you see the warning, use [**Cal-PerfDiag.exe**](https://github.com/CalLabsAI/Cal-PerfDiag/releases/download/v0.5.5/Cal-PerfDiag.exe), which is the same app without installing. The SHA-256 of the real installer is `ae232a634bc4098b38d1320da8be17df32d38c3e025af631de7fa1769ee7c568`. A file with another one is not ours.
+
 **Coming from an older version?** Open PerfDiag, and then run the installer. It closes the old copy and brings its settings and recordings along. The old files stay where they are, and you can delete them once everything looks right.
 
 <p align="center"><img src="assets/readme/use.png" width="100%" alt="Use it. 1, open it: start Cal - PerfDiag and allow admin rights, which reading frame times needs. 2, play: leave it running, and the overlay shows over windowed and borderless games, even while you use another window. 3, read the report: close the game to see where it stuttered, and why. Ctrl Shift O shows or hides the overlay. Ctrl Shift P moves to the next preset. Ctrl Shift M unlocks the overlay to drag it, or locks it. The overlay is a normal window, but no overlay can promise that every anti-cheat accepts it."></p>
